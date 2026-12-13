@@ -8,23 +8,32 @@ import android.widget.Toast
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ModuleEntry : XposedModule() {
+    private data class HookSpec(
+        val label: String,
+        val className: String,
+        val methodName: String,
+        val paramCount: Int? = null
+    )
+
     companion object {
         private const val TAG = "ZypherNC"
-        private const val TARGET_CLASS = "com.gLoader.MainActivity"
-        private const val TARGET_METHOD = "verifyDex"
-        private const val TARGET_PARAM_COUNT = 3
+        private val SPECS = listOf(
+            HookSpec("verifyPayload", "com.gCore.core.NativeCore", "verifyPayload"),
+            HookSpec("verifyDex", "com.gLoader.MainActivity", "verifyDex", paramCount = 3)
+        )
     }
 
-    private val targetHooked = AtomicBoolean(false)
+    private val hookedLabels = ConcurrentHashMap.newKeySet<String>()
     private val toastShown = AtomicBoolean(false)
 
     override fun onPackageReady(param: PackageReadyParam) {
         if (!param.isFirstPackage) return
 
-        tryHookTarget(param.classLoader)
+        tryHookAll(param.classLoader)
 
         runCatching {
             val onResume = Activity::class.java.getDeclaredMethod("onResume")
@@ -34,14 +43,14 @@ class ModuleEntry : XposedModule() {
                     val result = chain.proceed()
                     val activity = chain.thisObject as? Activity
                     if (activity != null) {
-                        if (!targetHooked.get()) {
-                            tryHookTarget(activity.classLoader)
+                        if (hookedLabels.size < SPECS.size) {
+                            tryHookAll(activity.classLoader)
                         }
                         if (toastShown.compareAndSet(false, true)) {
-                            val msg = if (targetHooked.get()) {
-                                "ZypherNC: Hooked"
+                            val msg = if (hookedLabels.isNotEmpty()) {
+                                "ZypherNC: Hooked ${hookedLabels.sorted().joinToString(", ")}"
                             } else {
-                                "ZypherNC: Target not found"
+                                "ZypherNC: Targets not found"
                             }
                             Handler(Looper.getMainLooper()).post {
                                 Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
@@ -55,18 +64,26 @@ class ModuleEntry : XposedModule() {
         }
     }
 
-    private fun tryHookTarget(classLoader: ClassLoader?) {
-        if (classLoader == null || targetHooked.get()) return
+    private fun tryHookAll(classLoader: ClassLoader?) {
+        if (classLoader == null) return
+        for (spec in SPECS) {
+            if (hookedLabels.contains(spec.label)) continue
+            tryHookSpec(classLoader, spec)
+        }
+    }
+
+    private fun tryHookSpec(classLoader: ClassLoader, spec: HookSpec) {
         runCatching {
-            val clazz = Class.forName(TARGET_CLASS, false, classLoader)
-            val targets = clazz.declaredMethods.filter {
-                it.name == TARGET_METHOD && it.parameterCount == TARGET_PARAM_COUNT
+            val clazz = Class.forName(spec.className, false, classLoader)
+            val targets = clazz.declaredMethods.filter { method ->
+                method.name == spec.methodName &&
+                    (spec.paramCount == null || method.parameterCount == spec.paramCount)
             }
             if (targets.isEmpty()) {
                 val foundCounts = clazz.declaredMethods
-                    .filter { it.name == TARGET_METHOD }
+                    .filter { it.name == spec.methodName }
                     .map { it.parameterCount }
-                log(Log.WARN, TAG, "$TARGET_CLASS#$TARGET_METHOD(3 args) missing; found paramCounts=$foundCounts")
+                log(Log.WARN, TAG, "${spec.className}#${spec.methodName} missing; paramCounts=$foundCounts")
                 return
             }
             for (method in targets) {
@@ -75,20 +92,17 @@ class ModuleEntry : XposedModule() {
                 hook(method)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
-                        val a = chain.args.getOrNull(0)
-                        val b = chain.args.getOrNull(1)
-                        val c = chain.args.getOrNull(2)
                         runCatching {
-                            log(Log.INFO, TAG, "verifyDex(a=$a, b=$b, c=$c) -> true")
+                            log(Log.INFO, TAG, "${spec.label}(${chain.args.joinToString()}) -> true")
                         }
                         if (returnsBoolean) true else null
                     }
             }
-            targetHooked.set(true)
-            log(Log.INFO, TAG, "Hooked $TARGET_CLASS#$TARGET_METHOD (${targets.size} overload)")
+            hookedLabels.add(spec.label)
+            log(Log.INFO, TAG, "Hooked ${spec.className}#${spec.methodName} (${targets.size} overload)")
         }.onFailure { err ->
             if (err !is ClassNotFoundException) {
-                log(Log.ERROR, TAG, "Failed to hook $TARGET_CLASS#$TARGET_METHOD", err)
+                log(Log.ERROR, TAG, "Failed to hook ${spec.className}#${spec.methodName}", err)
             }
         }
     }
