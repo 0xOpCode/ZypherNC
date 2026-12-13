@@ -8,7 +8,7 @@ Learning my first module for Vector / LSPosed using the modern `libxposed` API (
 
 ## Features
 
-- Hooks `com.gCore.core.NativeCore.verifyPayload` and `com.gLoader.MainActivity.verifyDex(a, b, c)` to return `true`, and shows a Toast listing hooked targets.
+- Hooks `com.gCore.core.NativeCore.verifyPayload` and `com.gLoader.MainActivity.verifyApk/verifyDex/verifyLib(String, String, String)` to return `true`, and shows a Toast listing hooked targets.
 - Streams hook logs to `ZypherNC` app cache via `LogProvider` (`zyphernc_logs.jsonl`) with an in-app filterable Logs viewer.
 - Checks GitHub Releases (`0xOpCode/ZypherNC`) in-app and downloads plus installs signed APK updates.
 - Builds signed debug and release APKs on GitHub Actions and publishes direct `.apk` assets to Releases.

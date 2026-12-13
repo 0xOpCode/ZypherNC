@@ -34,12 +34,15 @@ class ModuleEntry : XposedModule() {
         private val LOGS_URI: Uri = Uri.parse("content://dev.zyphernc.module.logs")
         private val SPECS = listOf(
             HookSpec("verifyPayload", "com.gCore.core.NativeCore", "verifyPayload"),
-            HookSpec("verifyDex", "com.gLoader.MainActivity", "verifyDex")
+            HookSpec("verifyApk", "com.gLoader.MainActivity", "verifyApk"),
+            HookSpec("verifyDex", "com.gLoader.MainActivity", "verifyDex"),
+            HookSpec("verifyLib", "com.gLoader.MainActivity", "verifyLib")
         )
     }
 
     private val hookedLabels = ConcurrentHashMap.newKeySet<String>()
     private val hookedMethodKeys = ConcurrentHashMap.newKeySet<String>()
+    private val deoptimizedClasses = ConcurrentHashMap.newKeySet<Int>()
     private val missLogged = ConcurrentHashMap.newKeySet<String>()
     private val coreHooksInstalled = AtomicBoolean(false)
     private val toastShown = AtomicBoolean(false)
@@ -203,7 +206,7 @@ class ModuleEntry : XposedModule() {
             }
 
             if (newHooks > 0) {
-                deoptimizeCallers(clazz, spec.methodName)
+                deoptimizeCallers(clazz)
                 hookedLabels.add(spec.label)
             }
         }.onFailure { err ->
@@ -220,9 +223,11 @@ class ModuleEntry : XposedModule() {
         }
     }
 
-    private fun deoptimizeCallers(clazz: Class<*>, targetMethodName: String) {
+    private fun deoptimizeCallers(clazz: Class<*>) {
+        if (!deoptimizedClasses.add(System.identityHashCode(clazz))) return
+        val hookedNames = SPECS.mapTo(HashSet()) { it.methodName }
         for (m in clazz.declaredMethods) {
-            if (m.name == targetMethodName) continue
+            if (m.name in hookedNames) continue
             val mods = m.modifiers
             if (Modifier.isAbstract(mods) || Modifier.isNative(mods)) continue
             runCatching { deoptimize(m) }
