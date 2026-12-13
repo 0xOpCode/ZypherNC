@@ -10,3 +10,4 @@ build
 *.aab
 *.jks
 *.keystore
+keystore.properties

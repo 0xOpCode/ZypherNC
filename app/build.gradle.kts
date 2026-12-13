@@ -1,6 +1,11 @@
+import java.io.File
+
 plugins {
     alias(libs.plugins.agp.app)
 }
+
+val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+val appVersionName = (findProperty("versionName") as String?) ?: "0.1.0"
 
 android {
     namespace = "dev.zyphernc.module"
@@ -11,8 +16,22 @@ android {
         applicationId = "dev.zyphernc.module"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+    }
+
+    val ksFilePath = System.getenv("KEYSTORE_FILE")
+    val hasReleaseSigning = !ksFilePath.isNullOrBlank() && File(ksFilePath).exists()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = File(ksFilePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -20,8 +39,16 @@ android {
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles("proguard-rules.pro")
-            signingConfig = signingConfigs["debug"]
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs["release"]
+            } else {
+                signingConfigs["debug"]
+            }
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {
@@ -45,4 +72,5 @@ android {
 dependencies {
     compileOnly(libs.libxposed.api)
     implementation(libs.libxposed.service)
+    implementation(libs.androidx.core)
 }
