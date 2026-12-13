@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.system.Os
 import android.util.Log
 import android.widget.Toast
 import dalvik.system.BaseDexClassLoader
@@ -14,6 +15,8 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import java.io.File
+import java.io.FileOutputStream
 import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -25,18 +28,29 @@ class ModuleEntry : XposedModule() {
     private data class HookSpec(
         val label: String,
         val className: String,
-        val methodName: String
+        val methodName: String,
+        val paramCount: Int? = null,
+        val writeSessionOnCall: Boolean = false
     )
 
     companion object {
         private const val TAG = "ZypherNC"
         private const val MAX_QUEUE = 150
+        private const val SESSION_FILE_NAME = "native_session.bin"
+        private val SESSION_MAGIC = byteArrayOf(0x31, 0x47, 0x4F, 0x4C)
         private val LOGS_URI: Uri = Uri.parse("content://dev.zyphernc.module.logs")
         private val SPECS = listOf(
             HookSpec("verifyPayload", "com.gCore.core.NativeCore", "verifyPayload"),
             HookSpec("verifyApk", "com.gLoader.MainActivity", "verifyApk"),
             HookSpec("verifyDex", "com.gLoader.MainActivity", "verifyDex"),
-            HookSpec("verifyLib", "com.gLoader.MainActivity", "verifyLib")
+            HookSpec("verifyLib", "com.gLoader.MainActivity", "verifyLib"),
+            HookSpec(
+                label = "manualMode",
+                className = "com.gLoader.MainActivity",
+                methodName = "manualMode",
+                paramCount = 1,
+                writeSessionOnCall = true
+            )
         )
     }
 
@@ -175,7 +189,10 @@ class ModuleEntry : XposedModule() {
     private fun tryHookSpec(classLoader: ClassLoader, spec: HookSpec, reportMiss: Boolean) {
         runCatching {
             val clazz = Class.forName(spec.className, false, classLoader)
-            val targets = clazz.declaredMethods.filter { it.name == spec.methodName }
+            val targets = clazz.declaredMethods.filter { method ->
+                method.name == spec.methodName &&
+                    (spec.paramCount == null || method.parameterCount == spec.paramCount)
+            }
             if (targets.isEmpty()) {
                 val available = clazz.declaredMethods.joinToString(", ") { it.name }
                 emitLog(Log.WARN, "${spec.className} found without ${spec.methodName}; methods=[$available]")
@@ -195,8 +212,13 @@ class ModuleEntry : XposedModule() {
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
                         val argsText = runCatching { chain.args.joinToString(", ") }.getOrElse { "?" }
-                        emitLog(Log.INFO, "CALL ${spec.label}($argsText) -> true")
-                        if (returnsBoolean) true else null
+                        val resultValue = if (spec.writeSessionOnCall) {
+                            writeNativeSession(chain.args.getOrNull(0)?.toString(), chain.thisObject)
+                        } else {
+                            emitLog(Log.INFO, "CALL ${spec.label}($argsText) -> true")
+                            true
+                        }
+                        if (returnsBoolean) resultValue else null
                     }
                 newHooks++
                 emitLog(
@@ -220,6 +242,27 @@ class ModuleEntry : XposedModule() {
             } else {
                 emitLog(Log.ERROR, "Failed to hook ${spec.className}#${spec.methodName}", err)
             }
+        }
+    }
+
+    private fun writeNativeSession(abc: String?, thiz: Any?): Boolean {
+        return runCatching {
+            val ctx = (thiz as? Context) ?: appContext
+            val filesDir = ctx?.filesDir ?: File("/data/data/$processLabel/files")
+            filesDir.parentFile?.mkdirs()
+            filesDir.mkdirs()
+
+            val outFile = File(filesDir, SESSION_FILE_NAME)
+            FileOutputStream(outFile).use { stream ->
+                stream.write(SESSION_MAGIC)
+                stream.flush()
+            }
+            Os.chmod(outFile.absolutePath, 0x180)
+            emitLog(Log.INFO, "CALL manualMode($abc) -> wrote ${outFile.absolutePath} (4B, 0600) -> true")
+            true
+        }.getOrElse { err ->
+            emitLog(Log.ERROR, "CALL manualMode($abc) failed", err)
+            false
         }
     }
 
