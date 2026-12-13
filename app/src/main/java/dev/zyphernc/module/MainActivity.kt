@@ -359,7 +359,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
             addView(rowDivider())
             addView(infoRow("Target Scope", scopeValueView, "None selected"))
             addView(rowDivider())
-            addView(infoRow("Active Hook", hookValueView, "verifyPayload, verifyDex(a,b,c) -> true"))
+            addView(infoRow("Active Hook", hookValueView, "verifyPayload, verifyApk/Dex/Lib -> true"))
         }
     }
 
