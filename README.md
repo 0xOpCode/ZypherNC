@@ -8,7 +8,7 @@ Learning my first module for Vector / LSPosed using the modern `libxposed` API (
 
 ## Features
 
-- Hooks `Activity.onResume` in scoped apps and shows a one-time Toast (`ZypherNC: Working successfully`).
+- Hooks `com.gCore.core.NativeCore.verifyPayload` to return `true` and shows a Toast (`ZypherNC: Hooked`) when located.
 - Checks GitHub Releases (`0xOpCode/ZypherNC`) in-app and downloads plus installs signed APK updates.
 - Builds signed debug and release APKs on GitHub Actions and publishes direct `.apk` assets to Releases.
 
