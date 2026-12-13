@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.widget.Toast
+import dalvik.system.BaseDexClassLoader
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
@@ -23,8 +24,7 @@ class ModuleEntry : XposedModule() {
     private data class HookSpec(
         val label: String,
         val className: String,
-        val methodName: String,
-        val paramCount: Int? = null
+        val methodName: String
     )
 
     companion object {
@@ -33,11 +33,13 @@ class ModuleEntry : XposedModule() {
         private val LOGS_URI: Uri = Uri.parse("content://dev.zyphernc.module.logs")
         private val SPECS = listOf(
             HookSpec("verifyPayload", "com.gCore.core.NativeCore", "verifyPayload"),
-            HookSpec("verifyDex", "com.gLoader.MainActivity", "verifyDex", paramCount = 3)
+            HookSpec("verifyDex", "com.gLoader.MainActivity", "verifyDex")
         )
     }
 
     private val hookedLabels = ConcurrentHashMap.newKeySet<String>()
+    private val missLogged = ConcurrentHashMap.newKeySet<String>()
+    private val coreHooksInstalled = AtomicBoolean(false)
     private val toastShown = AtomicBoolean(false)
     private val ipcWarned = AtomicBoolean(false)
     private val pendingLogs = ConcurrentLinkedQueue<LogStore.Entry>()
@@ -55,12 +57,76 @@ class ModuleEntry : XposedModule() {
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
-        if (!param.isFirstPackage) return
-        processLabel = param.packageName
-        emitLog(Log.INFO, "Package ready: ${param.packageName}")
+        if (param.isFirstPackage) {
+            processLabel = param.packageName
+        }
+        emitLog(Log.INFO, "Package ready: ${param.packageName} (first=${param.isFirstPackage})")
 
-        hookContextAttach()
-        tryHookAll(param.classLoader)
+        if (coreHooksInstalled.compareAndSet(false, true)) {
+            hookContextAttach()
+            hookDynamicLoaders()
+            hookActivityLifecycle()
+        }
+
+        tryHookAll(param.classLoader, reportMiss = param.isFirstPackage)
+    }
+
+    private fun hookContextAttach() {
+        runCatching {
+            val attach = Application::class.java.getDeclaredMethod("attach", Context::class.java)
+            hook(attach)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    val ctx = chain.args.getOrNull(0) as? Context
+                    if (ctx != null) {
+                        captureContext(ctx)
+                        tryHookAll(ctx.classLoader, reportMiss = false)
+                    }
+                    result
+                }
+        }.onFailure { err ->
+            emitLog(Log.WARN, "Application.attach hook skipped", err)
+        }
+    }
+
+    private fun hookDynamicLoaders() {
+        runCatching {
+            for (ctor in BaseDexClassLoader::class.java.declaredConstructors) {
+                hook(ctor)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val result = chain.proceed()
+                        val loader = chain.thisObject as? ClassLoader
+                        if (loader != null && hookedLabels.size < SPECS.size) {
+                            tryHookAll(loader, reportMiss = false)
+                        }
+                        result
+                    }
+            }
+        }.onFailure { err ->
+            emitLog(Log.WARN, "BaseDexClassLoader watch skipped", err)
+        }
+    }
+
+    private fun hookActivityLifecycle() {
+        runCatching {
+            val onCreate = Activity::class.java.getDeclaredMethod("onCreate", Bundle::class.java)
+            hook(onCreate)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val activity = chain.thisObject as? Activity
+                    if (activity != null) {
+                        captureContext(activity)
+                        if (hookedLabels.size < SPECS.size) {
+                            tryHookAll(activity.javaClass.classLoader, reportMiss = false)
+                        }
+                    }
+                    chain.proceed()
+                }
+        }.onFailure { err ->
+            emitLog(Log.WARN, "Activity.onCreate hook skipped", err)
+        }
 
         runCatching {
             val onResume = Activity::class.java.getDeclaredMethod("onResume")
@@ -72,7 +138,7 @@ class ModuleEntry : XposedModule() {
                     if (activity != null) {
                         captureContext(activity)
                         if (hookedLabels.size < SPECS.size) {
-                            tryHookAll(activity.classLoader)
+                            tryHookAll(activity.javaClass.classLoader, reportMiss = false)
                         }
                         if (toastShown.compareAndSet(false, true)) {
                             val msg = if (hookedLabels.isNotEmpty()) {
@@ -92,65 +158,55 @@ class ModuleEntry : XposedModule() {
         }
     }
 
-    private fun hookContextAttach() {
-        runCatching {
-            val attach = Application::class.java.getDeclaredMethod("attach", Context::class.java)
-            hook(attach)
-                .setExceptionMode(ExceptionMode.PROTECTIVE)
-                .intercept { chain ->
-                    val result = chain.proceed()
-                    val ctx = chain.args.getOrNull(0) as? Context
-                    if (ctx != null) captureContext(ctx)
-                    result
-                }
-        }.onFailure { err ->
-            emitLog(Log.WARN, "Application.attach hook skipped", err)
-        }
-    }
-
     private fun captureContext(context: Context) {
         if (appContext != null) return
         appContext = context.applicationContext ?: context
         flushLogsAsync()
     }
 
-    private fun tryHookAll(classLoader: ClassLoader?) {
+    private fun tryHookAll(classLoader: ClassLoader?, reportMiss: Boolean) {
         if (classLoader == null) return
         for (spec in SPECS) {
             if (hookedLabels.contains(spec.label)) continue
-            tryHookSpec(classLoader, spec)
+            tryHookSpec(classLoader, spec, reportMiss)
         }
     }
 
-    private fun tryHookSpec(classLoader: ClassLoader, spec: HookSpec) {
+    private fun tryHookSpec(classLoader: ClassLoader, spec: HookSpec, reportMiss: Boolean) {
         runCatching {
             val clazz = Class.forName(spec.className, false, classLoader)
-            val targets = clazz.declaredMethods.filter { method ->
-                method.name == spec.methodName &&
-                    (spec.paramCount == null || method.parameterCount == spec.paramCount)
-            }
+            val targets = clazz.declaredMethods.filter { it.name == spec.methodName }
             if (targets.isEmpty()) {
-                val foundCounts = clazz.declaredMethods
-                    .filter { it.name == spec.methodName }
-                    .map { it.parameterCount }
-                emitLog(Log.WARN, "${spec.className}#${spec.methodName} missing; paramCounts=$foundCounts")
+                val available = clazz.declaredMethods.joinToString(", ") { it.name }
+                emitLog(Log.WARN, "${spec.className} found without ${spec.methodName}; methods=[$available]")
                 return
             }
             for (method in targets) {
                 val returnsBoolean = method.returnType == Boolean::class.javaPrimitiveType ||
                     method.returnType == java.lang.Boolean::class.java
+                val sig = method.parameterTypes.joinToString(", ") { it.simpleName }
                 hook(method)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
                         val argsText = runCatching { chain.args.joinToString(", ") }.getOrElse { "?" }
-                        emitLog(Log.INFO, "${spec.label}($argsText) -> true")
+                        emitLog(Log.INFO, "CALL ${spec.label}($argsText) -> true")
                         if (returnsBoolean) true else null
                     }
+                emitLog(
+                    Log.INFO,
+                    "Hooked ${spec.className}#${spec.methodName}($sig) -> ${method.returnType.simpleName}"
+                )
             }
             hookedLabels.add(spec.label)
-            emitLog(Log.INFO, "Hooked ${spec.className}#${spec.methodName} (${targets.size} overload)")
         }.onFailure { err ->
-            if (err !is ClassNotFoundException) {
+            if (err is ClassNotFoundException) {
+                if (reportMiss && missLogged.add(spec.label)) {
+                    emitLog(
+                        Log.WARN,
+                        "${spec.className} not in initial ${classLoader.javaClass.simpleName}; watching loaders"
+                    )
+                }
+            } else {
                 emitLog(Log.ERROR, "Failed to hook ${spec.className}#${spec.methodName}", err)
             }
         }
