@@ -13,8 +13,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ModuleEntry : XposedModule() {
     companion object {
         private const val TAG = "ZypherNC"
-        private const val TARGET_CLASS = "com.gCore.core.NativeCore"
-        private const val TARGET_METHOD = "verifyPayload"
+        private const val TARGET_CLASS = "com.gLoader.MainActivity"
+        private const val TARGET_METHOD = "verifyDex"
+        private const val TARGET_PARAM_COUNT = 3
     }
 
     private val targetHooked = AtomicBoolean(false)
@@ -58,9 +59,14 @@ class ModuleEntry : XposedModule() {
         if (classLoader == null || targetHooked.get()) return
         runCatching {
             val clazz = Class.forName(TARGET_CLASS, false, classLoader)
-            val targets = clazz.declaredMethods.filter { it.name == TARGET_METHOD }
+            val targets = clazz.declaredMethods.filter {
+                it.name == TARGET_METHOD && it.parameterCount == TARGET_PARAM_COUNT
+            }
             if (targets.isEmpty()) {
-                log(Log.WARN, TAG, "$TARGET_CLASS located without $TARGET_METHOD")
+                val foundCounts = clazz.declaredMethods
+                    .filter { it.name == TARGET_METHOD }
+                    .map { it.parameterCount }
+                log(Log.WARN, TAG, "$TARGET_CLASS#$TARGET_METHOD(3 args) missing; found paramCounts=$foundCounts")
                 return
             }
             for (method in targets) {
@@ -68,7 +74,13 @@ class ModuleEntry : XposedModule() {
                     method.returnType == java.lang.Boolean::class.java
                 hook(method)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
-                    .intercept { _ ->
+                    .intercept { chain ->
+                        val a = chain.args.getOrNull(0)
+                        val b = chain.args.getOrNull(1)
+                        val c = chain.args.getOrNull(2)
+                        runCatching {
+                            log(Log.INFO, TAG, "verifyDex(a=$a, b=$b, c=$c) -> true")
+                        }
                         if (returnsBoolean) true else null
                     }
             }
