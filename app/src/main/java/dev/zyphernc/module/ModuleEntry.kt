@@ -14,6 +14,7 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
@@ -38,6 +39,7 @@ class ModuleEntry : XposedModule() {
     }
 
     private val hookedLabels = ConcurrentHashMap.newKeySet<String>()
+    private val hookedMethodKeys = ConcurrentHashMap.newKeySet<String>()
     private val missLogged = ConcurrentHashMap.newKeySet<String>()
     private val coreHooksInstalled = AtomicBoolean(false)
     private val toastShown = AtomicBoolean(false)
@@ -98,7 +100,7 @@ class ModuleEntry : XposedModule() {
                     .intercept { chain ->
                         val result = chain.proceed()
                         val loader = chain.thisObject as? ClassLoader
-                        if (loader != null && hookedLabels.size < SPECS.size) {
+                        if (loader != null) {
                             tryHookAll(loader, reportMiss = false)
                         }
                         result
@@ -118,9 +120,7 @@ class ModuleEntry : XposedModule() {
                     val activity = chain.thisObject as? Activity
                     if (activity != null) {
                         captureContext(activity)
-                        if (hookedLabels.size < SPECS.size) {
-                            tryHookAll(activity.javaClass.classLoader, reportMiss = false)
-                        }
+                        tryHookAll(activity.javaClass.classLoader, reportMiss = false)
                     }
                     chain.proceed()
                 }
@@ -137,9 +137,7 @@ class ModuleEntry : XposedModule() {
                     val activity = chain.thisObject as? Activity
                     if (activity != null) {
                         captureContext(activity)
-                        if (hookedLabels.size < SPECS.size) {
-                            tryHookAll(activity.javaClass.classLoader, reportMiss = false)
-                        }
+                        tryHookAll(activity.javaClass.classLoader, reportMiss = false)
                         if (toastShown.compareAndSet(false, true)) {
                             val msg = if (hookedLabels.isNotEmpty()) {
                                 "ZypherNC: Hooked ${hookedLabels.sorted().joinToString(", ")}"
@@ -167,7 +165,6 @@ class ModuleEntry : XposedModule() {
     private fun tryHookAll(classLoader: ClassLoader?, reportMiss: Boolean) {
         if (classLoader == null) return
         for (spec in SPECS) {
-            if (hookedLabels.contains(spec.label)) continue
             tryHookSpec(classLoader, spec, reportMiss)
         }
     }
@@ -181,10 +178,16 @@ class ModuleEntry : XposedModule() {
                 emitLog(Log.WARN, "${spec.className} found without ${spec.methodName}; methods=[$available]")
                 return
             }
+
+            var newHooks = 0
             for (method in targets) {
+                val key = "${System.identityHashCode(clazz)}:$method"
+                if (!hookedMethodKeys.add(key)) continue
+
                 val returnsBoolean = method.returnType == Boolean::class.javaPrimitiveType ||
                     method.returnType == java.lang.Boolean::class.java
                 val sig = method.parameterTypes.joinToString(", ") { it.simpleName }
+                val isNative = Modifier.isNative(method.modifiers)
                 hook(method)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
@@ -192,12 +195,17 @@ class ModuleEntry : XposedModule() {
                         emitLog(Log.INFO, "CALL ${spec.label}($argsText) -> true")
                         if (returnsBoolean) true else null
                     }
+                newHooks++
                 emitLog(
                     Log.INFO,
-                    "Hooked ${spec.className}#${spec.methodName}($sig) -> ${method.returnType.simpleName}"
+                    "Hooked ${spec.className}#${spec.methodName}($sig) -> ${method.returnType.simpleName} [native=$isNative, cl=${System.identityHashCode(clazz.classLoader)}]"
                 )
             }
-            hookedLabels.add(spec.label)
+
+            if (newHooks > 0) {
+                deoptimizeCallers(clazz, spec.methodName)
+                hookedLabels.add(spec.label)
+            }
         }.onFailure { err ->
             if (err is ClassNotFoundException) {
                 if (reportMiss && missLogged.add(spec.label)) {
@@ -209,6 +217,18 @@ class ModuleEntry : XposedModule() {
             } else {
                 emitLog(Log.ERROR, "Failed to hook ${spec.className}#${spec.methodName}", err)
             }
+        }
+    }
+
+    private fun deoptimizeCallers(clazz: Class<*>, targetMethodName: String) {
+        for (m in clazz.declaredMethods) {
+            if (m.name == targetMethodName) continue
+            val mods = m.modifiers
+            if (Modifier.isAbstract(mods) || Modifier.isNative(mods)) continue
+            runCatching { deoptimize(m) }
+        }
+        for (c in clazz.declaredConstructors) {
+            runCatching { deoptimize(c) }
         }
     }
 
