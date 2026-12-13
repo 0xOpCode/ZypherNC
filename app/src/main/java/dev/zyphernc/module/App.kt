@@ -35,11 +35,33 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
 
     override fun onServiceBind(service: XposedService) {
         Companion.service = service
+        LogStore.appendBatch(
+            this,
+            listOf(
+                LogStore.Entry(
+                    timestamp = System.currentTimeMillis(),
+                    level = "I",
+                    process = packageName,
+                    message = "Service bound: ${service.frameworkName} ${service.frameworkVersion} (API ${service.apiVersion})"
+                )
+            )
+        )
         listeners.forEach { it.onServiceStateChanged(service) }
     }
 
     override fun onServiceDied(service: XposedService) {
         Companion.service = null
+        LogStore.appendBatch(
+            this,
+            listOf(
+                LogStore.Entry(
+                    timestamp = System.currentTimeMillis(),
+                    level = "W",
+                    process = packageName,
+                    message = "Xposed service disconnected"
+                )
+            )
+        )
         listeners.forEach { it.onServiceStateChanged(null) }
     }
 }
