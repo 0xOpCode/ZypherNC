@@ -10,7 +10,25 @@ import java.util.UUID
 object MockRuleStore {
     const val REMOTE_PREFS_GROUP = "zypher_rules"
     const val KEY_RULES_JSON = "rules_json"
+    const val KEY_LOG_CONFIG_JSON = "log_config_json"
     private const val LOCAL_PREFS_NAME = "zypher_rules_local"
+
+    val DEFAULT_CATEGORIES: Set<String> = setOf(
+        LogStore.CAT_JAVA,
+        LogStore.CAT_NATIVE,
+        LogStore.CAT_HTTP_MOCK,
+        LogStore.CAT_LIBS,
+        LogStore.CAT_SERVICE
+    )
+
+    val ALL_CATEGORY_SPECS: List<Triple<String, String, String>> = listOf(
+        Triple(LogStore.CAT_JAVA, "Java Hooks", "Lifecycle, verifyPayload/Apk/Dex/Lib, manualMode"),
+        Triple(LogStore.CAT_NATIVE, "Native ELF", "native_init, ELF symbol scan, isValid hooks"),
+        Triple(LogStore.CAT_HTTP_MOCK, "HTTP Mocks", "Matched URL.openConnection() rule responses"),
+        Triple(LogStore.CAT_HTTP_RAW, "HTTP Traffic (Unmatched)", "Log unmatched http/https URLs before sending"),
+        Triple(LogStore.CAT_LIBS, "Lib Discovery", "Native library directory count and APK .so scan"),
+        Triple(LogStore.CAT_SERVICE, "Service Events", "XposedService binder connect and disconnect")
+    )
 
     data class Rule(
         val id: String,
@@ -21,36 +39,63 @@ object MockRuleStore {
         val responseBody: String
     )
 
-    fun load(context: Context, service: XposedService?): List<Rule> {
-        val remoteRaw = runCatching {
-            service?.getRemotePreferences(REMOTE_PREFS_GROUP)?.getString(KEY_RULES_JSON, null)
-        }.getOrNull()
-        val localRaw = context.getSharedPreferences(LOCAL_PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(KEY_RULES_JSON, null)
+    data class LogConfig(
+        val enabled: Boolean = true,
+        val categories: Set<String> = DEFAULT_CATEGORIES
+    ) {
+        fun allows(category: String): Boolean = enabled && category in categories
+    }
 
-        val chosen = when {
-            !remoteRaw.isNullOrBlank() -> remoteRaw
-            !localRaw.isNullOrBlank() -> {
-                if (service != null) {
-                    writeRemote(service, localRaw)
-                }
-                localRaw
-            }
-            else -> "[]"
-        }
-        return decode(chosen)
+    fun load(context: Context, service: XposedService?): List<Rule> {
+        val raw = loadRaw(context, service, KEY_RULES_JSON, "[]")
+        return decode(raw)
     }
 
     fun save(context: Context, service: XposedService?, rules: List<Rule>): Boolean {
-        val encoded = encode(rules)
-        context.getSharedPreferences(LOCAL_PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_RULES_JSON, encoded)
-            .apply()
-        return writeRemote(service, encoded)
+        return saveRaw(context, service, KEY_RULES_JSON, encode(rules))
+    }
+
+    fun loadLogConfig(context: Context, service: XposedService?): LogConfig {
+        val raw = loadRaw(context, service, KEY_LOG_CONFIG_JSON, "")
+        return decodeLogConfig(raw)
+    }
+
+    fun saveLogConfig(context: Context, service: XposedService?, config: LogConfig): Boolean {
+        return saveRaw(context, service, KEY_LOG_CONFIG_JSON, encodeLogConfig(config))
     }
 
     fun newId(): String = UUID.randomUUID().toString().take(8)
+
+    fun decodeLogConfig(raw: String?): LogConfig {
+        if (raw.isNullOrBlank()) return LogConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val enabled = obj.optBoolean("enabled", true)
+            val arr = obj.optJSONArray("categories")
+            val cats = if (arr == null) {
+                DEFAULT_CATEGORIES
+            } else {
+                LinkedHashSet<String>().apply {
+                    for (i in 0 until arr.length()) {
+                        val v = arr.optString(i, "").trim()
+                        if (v.isNotEmpty()) add(v)
+                    }
+                }
+            }
+            LogConfig(enabled = enabled, categories = cats)
+        }.getOrElse { LogConfig() }
+    }
+
+    fun encodeLogConfig(config: LogConfig): String {
+        val arr = JSONArray()
+        for (cat in config.categories) {
+            arr.put(cat)
+        }
+        return JSONObject().apply {
+            put("enabled", config.enabled)
+            put("categories", arr)
+        }.toString()
+    }
 
     fun decode(raw: String?): List<Rule> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -121,11 +166,48 @@ object MockRuleStore {
         return Regex(regexStr, RegexOption.IGNORE_CASE).matches(url)
     }
 
-    private fun writeRemote(service: XposedService?, encoded: String): Boolean {
+    private fun loadRaw(
+        context: Context,
+        service: XposedService?,
+        key: String,
+        fallback: String
+    ): String {
+        val remoteRaw = runCatching {
+            service?.getRemotePreferences(REMOTE_PREFS_GROUP)?.getString(key, null)
+        }.getOrNull()
+        val localRaw = context.getSharedPreferences(LOCAL_PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key, null)
+
+        return when {
+            !remoteRaw.isNullOrBlank() -> remoteRaw
+            !localRaw.isNullOrBlank() -> {
+                if (service != null) {
+                    writeRemote(service, key, localRaw)
+                }
+                localRaw
+            }
+            else -> fallback
+        }
+    }
+
+    private fun saveRaw(
+        context: Context,
+        service: XposedService?,
+        key: String,
+        encoded: String
+    ): Boolean {
+        context.getSharedPreferences(LOCAL_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key, encoded)
+            .apply()
+        return writeRemote(service, key, encoded)
+    }
+
+    private fun writeRemote(service: XposedService?, key: String, encoded: String): Boolean {
         if (service == null) return false
         return runCatching {
             val prefs: SharedPreferences = service.getRemotePreferences(REMOTE_PREFS_GROUP)
-            prefs.edit().putString(KEY_RULES_JSON, encoded).apply()
+            prefs.edit().putString(key, encoded).apply()
             true
         }.getOrElse { false }
     }

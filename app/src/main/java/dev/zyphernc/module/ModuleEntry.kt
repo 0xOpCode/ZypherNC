@@ -82,6 +82,9 @@ class ModuleEntry : XposedModule() {
     @Volatile
     private var mockRules: List<MockRuleStore.Rule> = emptyList()
 
+    @Volatile
+    private var logConfig: MockRuleStore.LogConfig = MockRuleStore.LogConfig()
+
     private external fun nativeIsReady(): Boolean
 
     private external fun nativeConfigure(nativeLibDir: String, libNamesCsv: String)
@@ -95,7 +98,7 @@ class ModuleEntry : XposedModule() {
             level == Log.WARN -> Log.WARN
             else -> Log.INFO
         }
-        emitLog(mapped, message)
+        emitLog(mapped, message, category = LogStore.CAT_NATIVE)
     }
 
     override fun onModuleLoaded(param: ModuleLoadedParam) {
@@ -156,7 +159,8 @@ class ModuleEntry : XposedModule() {
         if (diskLibs.isNotEmpty()) {
             emitLog(
                 Log.INFO,
-                "Lib dir ($libDirPath): ${diskLibs.size} libs -> [${diskLibs.joinToString(", ")}]"
+                "Lib dir ($libDirPath): ${diskLibs.size} libs -> [${diskLibs.joinToString(", ")}]",
+                category = LogStore.CAT_LIBS
             )
         }
 
@@ -165,10 +169,15 @@ class ModuleEntry : XposedModule() {
             if (apkLibs.isNotEmpty()) {
                 emitLog(
                     Log.INFO,
-                    "APK lib entries ($libDirPath empty): ${apkLibs.size} libs -> [${apkLibs.joinToString(", ")}]"
+                    "APK lib entries ($libDirPath empty): ${apkLibs.size} libs -> [${apkLibs.joinToString(", ")}]",
+                    category = LogStore.CAT_LIBS
                 )
             } else {
-                emitLog(Log.WARN, "No .so libs found in $libDirPath or APK for $packageName")
+                emitLog(
+                    Log.WARN,
+                    "No .so libs found in $libDirPath or APK for $packageName",
+                    category = LogStore.CAT_LIBS
+                )
             }
         }
 
@@ -211,15 +220,21 @@ class ModuleEntry : XposedModule() {
         runCatching {
             val prefs = getRemotePreferences(MockRuleStore.REMOTE_PREFS_GROUP)
             mockRules = MockRuleStore.decode(prefs.getString(MockRuleStore.KEY_RULES_JSON, null))
-            emitLog(Log.INFO, "Loaded ${mockRules.size} HTTP mock rules")
+            logConfig = MockRuleStore.decodeLogConfig(prefs.getString(MockRuleStore.KEY_LOG_CONFIG_JSON, null))
+            emitLog(Log.INFO, "Loaded ${mockRules.size} HTTP mock rules", category = LogStore.CAT_HTTP_MOCK)
             prefs.registerOnSharedPreferenceChangeListener { shared, key ->
-                if (key == MockRuleStore.KEY_RULES_JSON) {
-                    mockRules = MockRuleStore.decode(shared.getString(MockRuleStore.KEY_RULES_JSON, null))
-                    emitLog(Log.INFO, "Reloaded ${mockRules.size} HTTP mock rules")
+                when (key) {
+                    MockRuleStore.KEY_RULES_JSON -> {
+                        mockRules = MockRuleStore.decode(shared.getString(MockRuleStore.KEY_RULES_JSON, null))
+                        emitLog(Log.INFO, "Reloaded ${mockRules.size} HTTP mock rules", category = LogStore.CAT_HTTP_MOCK)
+                    }
+                    MockRuleStore.KEY_LOG_CONFIG_JSON -> {
+                        logConfig = MockRuleStore.decodeLogConfig(shared.getString(MockRuleStore.KEY_LOG_CONFIG_JSON, null))
+                    }
                 }
             }
         }.onFailure { err ->
-            emitLog(Log.WARN, "Remote HTTP rules unavailable", err)
+            emitLog(Log.WARN, "Remote HTTP rules unavailable", err, category = LogStore.CAT_HTTP_MOCK)
         }
     }
 
@@ -238,17 +253,24 @@ class ModuleEntry : XposedModule() {
                         if (proto != "http" && proto != "https") {
                             return@intercept chain.proceed()
                         }
-                        val rule = MockRuleStore.findMatch(mockRules, url.toString())
-                            ?: return@intercept chain.proceed()
+                        val urlStr = url.toString()
+                        val rule = MockRuleStore.findMatch(mockRules, urlStr)
+                        if (rule == null) {
+                            if (logConfig.allows(LogStore.CAT_HTTP_RAW)) {
+                                emitLog(Log.INFO, "HTTP $urlStr", category = LogStore.CAT_HTTP_RAW)
+                            }
+                            return@intercept chain.proceed()
+                        }
                         MockHttpsURLConnection(url, rule) { method, targetUrl, reqBytes ->
                             emitLog(
                                 Log.INFO,
-                                "MOCK $method $targetUrl -> HTTP ${rule.statusCode} (req=${reqBytes}B, resp=${rule.responseBody.length}c)"
+                                "MOCK $method $targetUrl -> HTTP ${rule.statusCode} (req=${reqBytes}B, resp=${rule.responseBody.length}c)",
+                                category = LogStore.CAT_HTTP_MOCK
                             )
                         }
                     }
             }.onFailure { err ->
-                emitLog(Log.WARN, "URL.openConnection hook skipped", err)
+                emitLog(Log.WARN, "URL.openConnection hook skipped", err, category = LogStore.CAT_HTTP_MOCK)
             }
         }
     }
@@ -443,12 +465,22 @@ class ModuleEntry : XposedModule() {
         }
     }
 
-    private fun emitLog(priority: Int, message: String, err: Throwable? = null) {
-        if (err != null) {
-            log(priority, TAG, message, err)
-        } else {
-            log(priority, TAG, message)
+    private fun emitLog(
+        priority: Int,
+        message: String,
+        err: Throwable? = null,
+        category: String = LogStore.inferCategory(message)
+    ) {
+        val allowed = logConfig.allows(category)
+        if (allowed || priority == Log.ERROR) {
+            if (err != null) {
+                log(priority, TAG, message, err)
+            } else {
+                log(priority, TAG, message)
+            }
         }
+        if (!allowed) return
+
         val level = when (priority) {
             Log.ERROR -> "E"
             Log.WARN -> "W"
@@ -467,7 +499,8 @@ class ModuleEntry : XposedModule() {
                 timestamp = System.currentTimeMillis(),
                 level = level,
                 process = processLabel,
-                message = fullMsg
+                message = fullMsg,
+                category = category
             )
         )
         flushLogsAsync()
