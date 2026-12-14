@@ -3,7 +3,9 @@ package dev.zyphernc.module
 import android.app.Activity
 import android.app.Application
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -22,6 +24,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.zip.ZipFile
 import kotlin.concurrent.Volatile
 
 class ModuleEntry : XposedModule() {
@@ -36,6 +39,7 @@ class ModuleEntry : XposedModule() {
     companion object {
         private const val TAG = "ZypherNC"
         private const val MAX_QUEUE = 150
+        private const val NATIVE_LIB_FILE = "libzypher_native.so"
         private const val SESSION_FILE_NAME = "native_session.bin"
         private val SESSION_MAGIC = byteArrayOf(0x31, 0x47, 0x4F, 0x4C)
         private val LOGS_URI: Uri = Uri.parse("content://dev.zyphernc.module.logs")
@@ -58,6 +62,8 @@ class ModuleEntry : XposedModule() {
     private val hookedMethodKeys = ConcurrentHashMap.newKeySet<String>()
     private val deoptimizedClasses = ConcurrentHashMap.newKeySet<Int>()
     private val missLogged = ConcurrentHashMap.newKeySet<String>()
+    private val scannedPackages = ConcurrentHashMap.newKeySet<String>()
+    private val nativeLoaded = AtomicBoolean(false)
     private val coreHooksInstalled = AtomicBoolean(false)
     private val toastShown = AtomicBoolean(false)
     private val ipcWarned = AtomicBoolean(false)
@@ -70,9 +76,26 @@ class ModuleEntry : XposedModule() {
     @Volatile
     private var appContext: Context? = null
 
+    private external fun nativeIsReady(): Boolean
+
+    private external fun nativeConfigure(nativeLibDir: String, libNamesCsv: String)
+
+    fun onNativeLog(level: Int, message: String) {
+        if (message.startsWith("Hooked native ")) {
+            hookedLabels.add("native:isValid")
+        }
+        val mapped = when {
+            level >= Log.ERROR -> Log.ERROR
+            level == Log.WARN -> Log.WARN
+            else -> Log.INFO
+        }
+        emitLog(mapped, message)
+    }
+
     override fun onModuleLoaded(param: ModuleLoadedParam) {
         processLabel = param.processName
         emitLog(Log.INFO, "Loaded in ${param.processName} ($frameworkName API $apiVersion)")
+        ensureNativeEngineLoaded()
     }
 
     override fun onPackageReady(param: PackageReadyParam) {
@@ -80,6 +103,8 @@ class ModuleEntry : XposedModule() {
             processLabel = param.packageName
         }
         emitLog(Log.INFO, "Package ready: ${param.packageName} (first=${param.isFirstPackage})")
+        ensureNativeEngineLoaded()
+        inspectTargetNativeLibs(param.packageName, param.applicationInfo)
 
         if (coreHooksInstalled.compareAndSet(false, true)) {
             hookContextAttach()
@@ -88,6 +113,89 @@ class ModuleEntry : XposedModule() {
         }
 
         tryHookAll(param.classLoader, reportMiss = param.isFirstPackage)
+    }
+
+    private fun ensureNativeEngineLoaded() {
+        if (!nativeLoaded.compareAndSet(false, true)) return
+        runCatching {
+            val nativeDir = moduleApplicationInfo.nativeLibraryDir
+            val soFile = if (!nativeDir.isNullOrBlank()) File(nativeDir, NATIVE_LIB_FILE) else null
+            if (soFile != null && soFile.exists()) {
+                System.load(soFile.absolutePath)
+            } else {
+                System.loadLibrary("zypher_native")
+            }
+            emitLog(Log.INFO, "Native engine loaded (ready=${nativeIsReady()})")
+        }.onFailure { err ->
+            emitLog(Log.ERROR, "Failed to load $NATIVE_LIB_FILE", err)
+        }
+    }
+
+    private fun inspectTargetNativeLibs(packageName: String, appInfo: ApplicationInfo) {
+        if (!scannedPackages.add(packageName)) return
+        val libDirPath = appInfo.nativeLibraryDir.orEmpty()
+        val diskLibs = if (libDirPath.isNotBlank()) {
+            File(libDirPath)
+                .takeIf { it.isDirectory }
+                ?.listFiles { file -> file.isFile && file.extension == "so" }
+                ?.map { it.name }
+                ?.sorted()
+                .orEmpty()
+        } else {
+            emptyList()
+        }
+
+        if (diskLibs.isNotEmpty()) {
+            emitLog(
+                Log.INFO,
+                "Lib dir ($libDirPath): ${diskLibs.size} libs -> [${diskLibs.joinToString(", ")}]"
+            )
+        }
+
+        val apkLibs = if (diskLibs.isEmpty()) scanApkNativeLibs(appInfo) else emptyList()
+        if (diskLibs.isEmpty()) {
+            if (apkLibs.isNotEmpty()) {
+                emitLog(
+                    Log.INFO,
+                    "APK lib entries ($libDirPath empty): ${apkLibs.size} libs -> [${apkLibs.joinToString(", ")}]"
+                )
+            } else {
+                emitLog(Log.WARN, "No .so libs found in $libDirPath or APK for $packageName")
+            }
+        }
+
+        val allNames = (diskLibs + apkLibs).distinct()
+        runCatching {
+            if (nativeIsReady()) {
+                nativeConfigure(libDirPath, allNames.joinToString(","))
+            }
+        }.onFailure { err ->
+            emitLog(Log.ERROR, "nativeConfigure failed", err)
+        }
+    }
+
+    private fun scanApkNativeLibs(appInfo: ApplicationInfo): List<String> {
+        val abi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
+        val abiPrefix = if (abi.isNotEmpty()) "lib/$abi/" else "lib/"
+        val paths = buildList {
+            appInfo.sourceDir?.let(::add)
+            appInfo.splitSourceDirs?.let(::addAll)
+        }
+        val names = LinkedHashSet<String>()
+        for (apkPath in paths) {
+            runCatching {
+                ZipFile(apkPath).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entryName = entries.nextElement().name
+                        if (entryName.startsWith(abiPrefix) && entryName.endsWith(".so")) {
+                            names.add(entryName.substringAfterLast('/'))
+                        }
+                    }
+                }
+            }
+        }
+        return names.sorted()
     }
 
     private fun hookContextAttach() {

@@ -4,3 +4,6 @@
 -keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
     public <init>();
 }
+-keepclassmembers class dev.zyphernc.module.ModuleEntry {
+    public void onNativeLog(int, java.lang.String);
+}
