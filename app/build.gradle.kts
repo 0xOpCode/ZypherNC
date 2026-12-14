@@ -18,6 +18,17 @@ android {
         targetSdk = 37
         versionCode = appVersionCode
         versionName = appVersionName
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+    }
+
+    ndkVersion = "27.2.12479018"
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
     }
 
     val ksFilePath = System.getenv("KEYSTORE_FILE")
