@@ -5,13 +5,41 @@ import android.content.SharedPreferences
 import io.github.libxposed.service.XposedService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.LinkedHashMap
 import java.util.UUID
 
 object MockRuleStore {
     const val REMOTE_PREFS_GROUP = "zypher_rules"
     const val KEY_RULES_JSON = "rules_json"
     const val KEY_LOG_CONFIG_JSON = "log_config_json"
+    const val KEY_TOAST_CONFIG_JSON = "toast_config_json"
+    const val KEY_HOOK_TOGGLES_JSON = "hook_toggles_json"
     private const val LOCAL_PREFS_NAME = "zypher_rules_local"
+
+    const val HOOK_VERIFY_PAYLOAD = "verifyPayload"
+    const val HOOK_VERIFY_APK = "verifyApk"
+    const val HOOK_VERIFY_DEX = "verifyDex"
+    const val HOOK_VERIFY_LIB = "verifyLib"
+    const val HOOK_MANUAL_MODE = "manualMode"
+    const val HOOK_NATIVE_IS_VALID = "native_isValid"
+    const val HOOK_HTTP_MOCK = "http_mock"
+
+    data class HookMeta(
+        val key: String,
+        val badge: String,
+        val title: String,
+        val summary: String
+    )
+
+    val ALL_HOOKS: List<HookMeta> = listOf(
+        HookMeta(HOOK_VERIFY_PAYLOAD, "JAVA", "NativeCore.verifyPayload", "Returns true on com.gCore.core.NativeCore"),
+        HookMeta(HOOK_VERIFY_APK, "JAVA", "MainActivity.verifyApk", "Returns true on com.gLoader.MainActivity"),
+        HookMeta(HOOK_VERIFY_DEX, "JAVA", "MainActivity.verifyDex", "Returns true on com.gLoader.MainActivity"),
+        HookMeta(HOOK_VERIFY_LIB, "JAVA", "MainActivity.verifyLib", "Returns true on com.gLoader.MainActivity"),
+        HookMeta(HOOK_MANUAL_MODE, "JAVA", "MainActivity.manualMode", "Writes native_session.bin (1GOL, 0600) -> true"),
+        HookMeta(HOOK_NATIVE_IS_VALID, "NATV", "Native ELF isValid", "Scans scoped .so files and returns true"),
+        HookMeta(HOOK_HTTP_MOCK, "HTTP", "URL.openConnection Mock", "Intercepts HTTP/HTTPS using saved rules")
+    )
 
     val DEFAULT_CATEGORIES: Set<String> = setOf(
         LogStore.CAT_JAVA,
@@ -30,13 +58,29 @@ object MockRuleStore {
         Triple(LogStore.CAT_SERVICE, "Service Events", "XposedService binder connect and disconnect")
     )
 
+    enum class MatchMode(val label: String) {
+        CONTAINS("Contains"),
+        WILDCARD("Wildcard"),
+        REGEX("Regex"),
+        EXACT("Exact");
+
+        companion object {
+            fun fromName(raw: String?): MatchMode =
+                entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: CONTAINS
+        }
+    }
+
     data class Rule(
         val id: String,
         val enabled: Boolean,
         val urlPattern: String,
-        val statusCode: Int,
-        val contentType: String,
-        val responseBody: String
+        val matchMode: MatchMode = MatchMode.CONTAINS,
+        val methodFilter: String = "ANY",
+        val statusCode: Int = 200,
+        val contentType: String = "application/json",
+        val headers: Map<String, String> = emptyMap(),
+        val delayMs: Long = 0L,
+        val responseBody: String = ""
     )
 
     data class LogConfig(
@@ -46,25 +90,91 @@ object MockRuleStore {
         fun allows(category: String): Boolean = enabled && category in categories
     }
 
-    fun load(context: Context, service: XposedService?): List<Rule> {
-        val raw = loadRaw(context, service, KEY_RULES_JSON, "[]")
-        return decode(raw)
-    }
+    data class ToastConfig(
+        val enabled: Boolean = true,
+        val message: String = "ZypherNC: Hooked {hooks}",
+        val longDuration: Boolean = true
+    )
 
-    fun save(context: Context, service: XposedService?, rules: List<Rule>): Boolean {
-        return saveRaw(context, service, KEY_RULES_JSON, encode(rules))
-    }
+    fun load(context: Context, service: XposedService?): List<Rule> =
+        decode(loadRaw(context, service, KEY_RULES_JSON, "[]"))
 
-    fun loadLogConfig(context: Context, service: XposedService?): LogConfig {
-        val raw = loadRaw(context, service, KEY_LOG_CONFIG_JSON, "")
-        return decodeLogConfig(raw)
-    }
+    fun save(context: Context, service: XposedService?, rules: List<Rule>): Boolean =
+        saveRaw(context, service, KEY_RULES_JSON, encode(rules))
 
-    fun saveLogConfig(context: Context, service: XposedService?, config: LogConfig): Boolean {
-        return saveRaw(context, service, KEY_LOG_CONFIG_JSON, encodeLogConfig(config))
-    }
+    fun loadLogConfig(context: Context, service: XposedService?): LogConfig =
+        decodeLogConfig(loadRaw(context, service, KEY_LOG_CONFIG_JSON, ""))
+
+    fun saveLogConfig(context: Context, service: XposedService?, config: LogConfig): Boolean =
+        saveRaw(context, service, KEY_LOG_CONFIG_JSON, encodeLogConfig(config))
+
+    fun loadToastConfig(context: Context, service: XposedService?): ToastConfig =
+        decodeToastConfig(loadRaw(context, service, KEY_TOAST_CONFIG_JSON, ""))
+
+    fun saveToastConfig(context: Context, service: XposedService?, config: ToastConfig): Boolean =
+        saveRaw(context, service, KEY_TOAST_CONFIG_JSON, encodeToastConfig(config))
+
+    fun loadHookToggles(context: Context, service: XposedService?): Map<String, Boolean> =
+        decodeHookToggles(loadRaw(context, service, KEY_HOOK_TOGGLES_JSON, ""))
+
+    fun saveHookToggles(context: Context, service: XposedService?, toggles: Map<String, Boolean>): Boolean =
+        saveRaw(context, service, KEY_HOOK_TOGGLES_JSON, encodeHookToggles(toggles))
 
     fun newId(): String = UUID.randomUUID().toString().take(8)
+
+    fun parseHeadersText(raw: String): Map<String, String> {
+        val map = LinkedHashMap<String, String>()
+        for (line in raw.lines()) {
+            val idx = line.indexOf(':')
+            if (idx <= 0) continue
+            val k = line.substring(0, idx).trim()
+            val v = line.substring(idx + 1).trim()
+            if (k.isNotEmpty()) map[k] = v
+        }
+        return map
+    }
+
+    fun formatHeadersText(headers: Map<String, String>): String =
+        headers.entries.joinToString("\n") { (k, v) -> "$k: $v" }
+
+    fun decodeToastConfig(raw: String?): ToastConfig {
+        if (raw.isNullOrBlank()) return ToastConfig()
+        return runCatching {
+            val obj = JSONObject(raw)
+            ToastConfig(
+                enabled = obj.optBoolean("enabled", true),
+                message = obj.optString("message", "ZypherNC: Hooked {hooks}").ifBlank { "ZypherNC: Hooked {hooks}" },
+                longDuration = obj.optBoolean("longDuration", true)
+            )
+        }.getOrElse { ToastConfig() }
+    }
+
+    fun encodeToastConfig(config: ToastConfig): String = JSONObject().apply {
+        put("enabled", config.enabled)
+        put("message", config.message)
+        put("longDuration", config.longDuration)
+    }.toString()
+
+    fun decodeHookToggles(raw: String?): Map<String, Boolean> {
+        val out = LinkedHashMap<String, Boolean>()
+        for (meta in ALL_HOOKS) out[meta.key] = true
+        if (raw.isNullOrBlank()) return out
+        runCatching {
+            val obj = JSONObject(raw)
+            for (meta in ALL_HOOKS) {
+                if (obj.has(meta.key)) {
+                    out[meta.key] = obj.optBoolean(meta.key, true)
+                }
+            }
+        }
+        return out
+    }
+
+    fun encodeHookToggles(toggles: Map<String, Boolean>): String = JSONObject().apply {
+        for (meta in ALL_HOOKS) {
+            put(meta.key, toggles[meta.key] ?: true)
+        }
+    }.toString()
 
     fun decodeLogConfig(raw: String?): LogConfig {
         if (raw.isNullOrBlank()) return LogConfig()
@@ -88,9 +198,7 @@ object MockRuleStore {
 
     fun encodeLogConfig(config: LogConfig): String {
         val arr = JSONArray()
-        for (cat in config.categories) {
-            arr.put(cat)
-        }
+        for (cat in config.categories) arr.put(cat)
         return JSONObject().apply {
             put("enabled", config.enabled)
             put("categories", arr)
@@ -106,13 +214,33 @@ object MockRuleStore {
                 val obj = arr.getJSONObject(i)
                 val pattern = obj.optString("urlPattern", "").trim()
                 if (pattern.isEmpty()) continue
+                val mode = if (obj.has("matchMode")) {
+                    MatchMode.fromName(obj.optString("matchMode"))
+                } else if (pattern.contains('*')) {
+                    MatchMode.WILDCARD
+                } else {
+                    MatchMode.CONTAINS
+                }
+                val headersMap = LinkedHashMap<String, String>()
+                val hObj = obj.optJSONObject("headers")
+                if (hObj != null) {
+                    val keys = hObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        headersMap[k] = hObj.optString(k, "")
+                    }
+                }
                 list.add(
                     Rule(
                         id = obj.optString("id", newId()),
                         enabled = obj.optBoolean("enabled", true),
                         urlPattern = pattern,
+                        matchMode = mode,
+                        methodFilter = obj.optString("methodFilter", "ANY").uppercase().ifBlank { "ANY" },
                         statusCode = obj.optInt("statusCode", 200).coerceIn(100, 599),
                         contentType = obj.optString("contentType", "application/json").ifBlank { "application/json" },
+                        headers = headersMap,
+                        delayMs = obj.optLong("delayMs", 0L).coerceIn(0L, 30_000L),
                         responseBody = obj.optString("responseBody", "")
                     )
                 )
@@ -124,13 +252,19 @@ object MockRuleStore {
     fun encode(rules: List<Rule>): String {
         val arr = JSONArray()
         for (rule in rules) {
+            val hObj = JSONObject()
+            for ((k, v) in rule.headers) hObj.put(k, v)
             arr.put(
                 JSONObject().apply {
                     put("id", rule.id)
                     put("enabled", rule.enabled)
                     put("urlPattern", rule.urlPattern)
+                    put("matchMode", rule.matchMode.name)
+                    put("methodFilter", rule.methodFilter)
                     put("statusCode", rule.statusCode)
                     put("contentType", rule.contentType)
+                    put("headers", hObj)
+                    put("delayMs", rule.delayMs)
                     put("responseBody", rule.responseBody)
                 }
             )
@@ -138,32 +272,31 @@ object MockRuleStore {
         return arr.toString()
     }
 
-    fun findMatch(rules: List<Rule>, url: String): Rule? {
-        if (url.isEmpty()) return null
-        for (rule in rules) {
-            if (!rule.enabled) continue
-            if (matchesPattern(rule.urlPattern, url)) return rule
-        }
-        return null
+    fun findMatches(rules: List<Rule>, url: String): List<Rule> {
+        if (url.isEmpty()) return emptyList()
+        return rules.filter { it.enabled && matchesRule(it, url) }
     }
 
-    private fun matchesPattern(pattern: String, url: String): Boolean {
-        val trimmed = pattern.trim()
+    fun matchesRule(rule: Rule, url: String): Boolean {
+        val trimmed = rule.urlPattern.trim()
         if (trimmed.isEmpty()) return false
-        if (!trimmed.contains('*')) {
-            return url.contains(trimmed, ignoreCase = true)
-        }
-        val regexStr = buildString {
-            append('^')
-            for (ch in trimmed) {
-                when (ch) {
-                    '*' -> append(".*")
-                    else -> append(Regex.escape(ch.toString()))
+        return when (rule.matchMode) {
+            MatchMode.CONTAINS -> url.contains(trimmed, ignoreCase = true)
+            MatchMode.EXACT -> url.equals(trimmed, ignoreCase = true)
+            MatchMode.WILDCARD -> {
+                val regexStr = buildString {
+                    append('^')
+                    for (ch in trimmed) {
+                        if (ch == '*') append(".*") else append(Regex.escape(ch.toString()))
+                    }
+                    append('$')
                 }
+                Regex(regexStr, RegexOption.IGNORE_CASE).matches(url)
             }
-            append('$')
+            MatchMode.REGEX -> runCatching {
+                Regex(trimmed, RegexOption.IGNORE_CASE).containsMatchIn(url)
+            }.getOrDefault(false)
         }
-        return Regex(regexStr, RegexOption.IGNORE_CASE).matches(url)
     }
 
     private fun loadRaw(
@@ -181,9 +314,7 @@ object MockRuleStore {
         return when {
             !remoteRaw.isNullOrBlank() -> remoteRaw
             !localRaw.isNullOrBlank() -> {
-                if (service != null) {
-                    writeRemote(service, key, localRaw)
-                }
+                if (service != null) writeRemote(service, key, localRaw)
                 localRaw
             }
             else -> fallback

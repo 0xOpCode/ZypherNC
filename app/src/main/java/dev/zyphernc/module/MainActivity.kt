@@ -24,6 +24,7 @@ import android.view.ViewOutlineProvider
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -37,8 +38,11 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import io.github.libxposed.service.XposedService
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -51,6 +55,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
         val bgSecondary = Color.parseColor("#241F45")
         val bgTabActive = Color.parseColor("#2A2352")
         val bgTrack = Color.parseColor("#2B2552")
+        val mascotBg = Color.parseColor("#121327")
         val borderPlum = Color.parseColor("#2F285C")
         val borderSoft = Color.parseColor("#3F3673")
         val divider = Color.parseColor("#27214A")
@@ -82,9 +87,20 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
     private lateinit var statusPill: TextView
     private lateinit var heroSummaryView: TextView
+    private lateinit var statHooksPill: TextView
+    private lateinit var statRulesPill: TextView
+    private lateinit var statLogsPill: TextView
     private lateinit var frameworkValueView: TextView
     private lateinit var apiValueView: TextView
     private lateinit var scopeValueView: TextView
+    private lateinit var hooksCountChip: TextView
+    private lateinit var activeHooksListContainer: LinearLayout
+
+    private lateinit var toastToggleChip: TextView
+    private lateinit var toastMessageInput: EditText
+    private lateinit var toastShortChip: TextView
+    private lateinit var toastLongChip: TextView
+
     private lateinit var updateStatusView: TextView
     private lateinit var downloadProgress: ProgressBar
     private lateinit var checkButton: Button
@@ -94,12 +110,16 @@ class MainActivity : Activity(), App.ServiceStateListener {
     private lateinit var ruleSyncHintView: TextView
     private lateinit var urlPatternInput: EditText
     private lateinit var statusCodeInput: EditText
+    private lateinit var delayMsInput: EditText
     private lateinit var contentTypeInput: EditText
+    private lateinit var headersInput: EditText
     private lateinit var responseBodyInput: EditText
     private lateinit var saveRuleButton: Button
     private lateinit var cancelRuleEditButton: Button
     private lateinit var rulesListHeading: TextView
     private lateinit var rulesListContainer: LinearLayout
+    private val matchModeViews = LinkedHashMap<MockRuleStore.MatchMode, TextView>()
+    private val methodFilterViews = LinkedHashMap<String, TextView>()
 
     private lateinit var logsListContainer: LinearLayout
     private lateinit var logsCountSummary: TextView
@@ -117,6 +137,11 @@ class MainActivity : Activity(), App.ServiceStateListener {
     private var logSearchQuery: String = ""
     private var checklistExpanded = false
     private var currentLogConfig = MockRuleStore.LogConfig()
+    private var currentToastConfig = MockRuleStore.ToastConfig()
+    private var currentHookToggles: MutableMap<String, Boolean> = LinkedHashMap()
+    private var selectedMatchMode = MockRuleStore.MatchMode.CONTAINS
+    private var selectedMethodFilter = "ANY"
+
     private var cachedLogs: List<LogStore.Entry> = emptyList()
     private var currentRules: List<MockRuleStore.Rule> = emptyList()
     private var editingRuleId: String? = null
@@ -157,6 +182,8 @@ class MainActivity : Activity(), App.ServiceStateListener {
             orientation = LinearLayout.VERTICAL
             addView(buildHeroCard())
             addView(buildFrameworkCard(), marginTop(14))
+            addView(buildActiveHooksCard(), marginTop(14))
+            addView(buildToastCard(), marginTop(14))
             addView(buildUpdaterCard(), marginTop(14))
         }
 
@@ -201,6 +228,8 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
         setContentView(root)
         updateTabVisuals()
+        refreshHookToggles()
+        refreshToastConfig()
         refreshRules()
         refreshLogConfig()
         refreshLogs()
@@ -219,7 +248,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
             setLayerHeight(1, dp(1))
         }
 
-        val miniAvatar = createRoundedMascot(sizeDp = 38, borderDp = 1.5f)
+        val miniAvatar = createRoundedMascot(sizeDp = 40, borderDp = 1.5f)
 
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -309,8 +338,15 @@ class MainActivity : Activity(), App.ServiceStateListener {
         if (activeTab == tab) return
         activeTab = tab
         updateTabVisuals()
+        if (tab == Tab.OVERVIEW) {
+            refreshHookToggles()
+            refreshToastConfig()
+        }
         if (tab == Tab.RULES) refreshRules()
-        if (tab == Tab.LOGS) refreshLogs()
+        if (tab == Tab.LOGS) {
+            refreshLogConfig()
+            refreshLogs()
+        }
     }
 
     private fun updateTabVisuals() {
@@ -335,7 +371,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
     }
 
     private fun buildHeroCard(): LinearLayout {
-        val mascot = createRoundedMascot(sizeDp = 76, borderDp = 2f)
+        val mascot = createRoundedMascot(sizeDp = 80, borderDp = 2f)
         mascotFloatAnimator = ObjectAnimator.ofFloat(mascot, View.TRANSLATION_Y, -dp(2).toFloat(), dp(3).toFloat()).apply {
             duration = 2200L
             repeatMode = ValueAnimator.REVERSE
@@ -353,7 +389,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
         }
 
         val headline = TextView(this).apply {
-            text = "Module Companion"
+            text = "The Fool's Sanctuary"
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Palette.textPrimary)
@@ -377,20 +413,48 @@ class MainActivity : Activity(), App.ServiceStateListener {
             addView(heroSummaryView)
         }
 
-        return cardContainer().apply {
+        val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(mascot)
             addView(rightCol)
         }
+
+        statHooksPill = statChip("Hooks 7/7") { switchTab(Tab.OVERVIEW) }
+        statRulesPill = statChip("Rules 0") { switchTab(Tab.RULES) }
+        statLogsPill = statChip("Logs 0") { switchTab(Tab.LOGS) }
+
+        val statsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(14), 0, 0)
+            val gap = dp(8)
+            addView(statHooksPill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
+            addView(statRulesPill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = gap })
+            addView(statLogsPill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        return cardContainer().apply {
+            addView(topRow)
+            addView(statsRow)
+        }
+    }
+
+    private fun statChip(text: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 11.5f
+        typeface = Typeface.DEFAULT_BOLD
+        gravity = Gravity.CENTER
+        setTextColor(Palette.gold)
+        setPadding(dp(8), dp(7), dp(8), dp(7))
+        background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 12)
+        setOnClickListener { onClick() }
     }
 
     private fun buildFrameworkCard(): LinearLayout {
-        val heading = sectionHeading("Framework & Hook")
+        val heading = sectionHeading("Framework & Scope")
         frameworkValueView = TextView(this)
         apiValueView = TextView(this)
         scopeValueView = TextView(this)
-        val hookValueView = TextView(this)
 
         return cardContainer().apply {
             addView(heading)
@@ -399,8 +463,278 @@ class MainActivity : Activity(), App.ServiceStateListener {
             addView(infoRow("API Level", apiValueView, "--"))
             addView(rowDivider())
             addView(infoRow("Target Scope", scopeValueView, "None selected"))
-            addView(rowDivider())
-            addView(infoRow("Active Hook", hookValueView, "Java + Native isValid + HTTP Mock"))
+        }
+    }
+
+    private fun buildActiveHooksCard(): LinearLayout {
+        val title = TextView(this).apply {
+            text = "Active Hooks"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.gold)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        hooksCountChip = TextView(this).apply {
+            text = "7/7 ON"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.emeraldText)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = pillDrawable(Palette.emeraldBg, Palette.emeraldBorder, 999)
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+            addView(title)
+            addView(hooksCountChip)
+        }
+
+        activeHooksListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        return cardContainer().apply {
+            addView(headerRow)
+            addView(activeHooksListContainer)
+        }
+    }
+
+    private fun refreshHookToggles() {
+        currentHookToggles = MockRuleStore.loadHookToggles(this, boundService).toMutableMap()
+        val enabledCount = MockRuleStore.ALL_HOOKS.count { currentHookToggles[it.key] ?: true }
+        val total = MockRuleStore.ALL_HOOKS.size
+        hooksCountChip.text = "$enabledCount/$total ON"
+        statHooksPill.text = "Hooks $enabledCount/$total"
+
+        activeHooksListContainer.removeAllViews()
+        MockRuleStore.ALL_HOOKS.forEachIndexed { index, meta ->
+            if (index > 0) activeHooksListContainer.addView(rowDivider())
+            val isEnabled = currentHookToggles[meta.key] ?: true
+
+            val (badgeColor, badgeBg, badgeBorder) = when (meta.badge) {
+                "NATV" -> Triple(Palette.gold, Palette.amberBg, Palette.amberBorder)
+                "HTTP" -> Triple(Palette.crimsonText, Palette.crimsonBg, Palette.crimsonBorder)
+                else -> Triple(Palette.emeraldText, Palette.emeraldBg, Palette.emeraldBorder)
+            }
+
+            val badge = TextView(this).apply {
+                text = meta.badge
+                textSize = 10f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(badgeColor)
+                setPadding(dp(7), dp(3), dp(7), dp(3))
+                background = pillDrawable(badgeBg, badgeBorder, 6)
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(10)
+                    marginEnd = dp(10)
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = meta.title
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Palette.textPrimary)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = meta.summary
+                    textSize = 11.5f
+                    setTextColor(Palette.textSecondary)
+                })
+            }
+
+            val toggle = TextView(this).apply {
+                text = if (isEnabled) "ON" else "OFF"
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(11), dp(4), dp(11), dp(4))
+                if (isEnabled) {
+                    setTextColor(Palette.emeraldText)
+                    background = pillDrawable(Palette.emeraldBg, Palette.emeraldBorder, 999)
+                } else {
+                    setTextColor(Palette.textSecondary)
+                    background = pillDrawable(Palette.bgSecondary, Palette.borderPlum, 999)
+                }
+                setOnClickListener {
+                    currentHookToggles[meta.key] = !isEnabled
+                    MockRuleStore.saveHookToggles(this@MainActivity, boundService, currentHookToggles)
+                    refreshHookToggles()
+                }
+            }
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(10), 0, dp(10))
+                addView(badge)
+                addView(textCol)
+                addView(toggle)
+            }
+            activeHooksListContainer.addView(row)
+        }
+    }
+
+    private fun buildToastCard(): LinearLayout {
+        val heading = TextView(this).apply {
+            text = "Launch Toast"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.gold)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        toastToggleChip = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setOnClickListener {
+                val updated = currentToastConfig.copy(enabled = !currentToastConfig.enabled)
+                MockRuleStore.saveToastConfig(this@MainActivity, boundService, updated)
+                refreshToastConfig()
+            }
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+            addView(heading)
+            addView(toastToggleChip)
+        }
+
+        toastMessageInput = styledEditText(
+            hint = "ZypherNC: Hooked {hooks}",
+            inputType = InputType.TYPE_CLASS_TEXT,
+            singleLine = true
+        )
+
+        val hintLabel = TextView(this).apply {
+            text = "Placeholders: {hooks}, {pkg}, {count}"
+            textSize = 11.5f
+            setTextColor(Palette.textSecondary)
+            setPadding(0, dp(5), 0, dp(10))
+        }
+
+        toastShortChip = TextView(this).apply {
+            text = "Short (2s)"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            setOnClickListener {
+                currentToastConfig = currentToastConfig.copy(longDuration = false)
+                updateToastDurationChips()
+            }
+        }
+
+        toastLongChip = TextView(this).apply {
+            text = "Long (3.5s)"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            setOnClickListener {
+                currentToastConfig = currentToastConfig.copy(longDuration = true)
+                updateToastDurationChips()
+            }
+        }
+
+        val durationRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(12))
+            addView(toastShortChip)
+            addView(toastLongChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(8)
+            })
+        }
+
+        val saveBtn = styledButton(
+            label = "Save Toast",
+            fillColor = Palette.gold,
+            strokeColor = Palette.gold,
+            textColor = Palette.inkDark,
+            rippleColor = Palette.rippleDark,
+            iconRes = 0
+        ).apply {
+            setOnClickListener {
+                val msg = toastMessageInput.text.toString().trim().ifEmpty { "ZypherNC: Hooked {hooks}" }
+                val updated = currentToastConfig.copy(message = msg)
+                val synced = MockRuleStore.saveToastConfig(this@MainActivity, boundService, updated)
+                refreshToastConfig()
+                Toast.makeText(
+                    this@MainActivity,
+                    if (synced) "Toast saved & synced" else "Toast saved locally",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        val previewBtn = styledButton(
+            label = "Preview",
+            fillColor = Palette.bgSecondary,
+            strokeColor = Palette.borderSoft,
+            textColor = Palette.textPrimary,
+            rippleColor = Palette.rippleLight,
+            iconRes = 0
+        ).apply {
+            setOnClickListener {
+                val raw = toastMessageInput.text.toString().trim().ifEmpty { "ZypherNC: Hooked {hooks}" }
+                val formatted = raw
+                    .replace("{hooks}", "verifyDex, verifyPayload")
+                    .replace("{pkg}", "com.example.app")
+                    .replace("{count}", "2")
+                val dur = if (currentToastConfig.longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+                Toast.makeText(this@MainActivity, formatted, dur).show()
+            }
+        }
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(saveBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = dp(8) })
+            addView(previewBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+
+        return cardContainer().apply {
+            addView(headerRow)
+            addView(fieldLabel("Custom Toast Message"))
+            addView(toastMessageInput)
+            addView(hintLabel)
+            addView(durationRow)
+            addView(btnRow)
+        }
+    }
+
+    private fun refreshToastConfig() {
+        currentToastConfig = MockRuleStore.loadToastConfig(this, boundService)
+        if (currentToastConfig.enabled) {
+            toastToggleChip.text = "Toast: ON"
+            toastToggleChip.setTextColor(Palette.emeraldText)
+            toastToggleChip.background = pillDrawable(Palette.emeraldBg, Palette.emeraldBorder, 999)
+        } else {
+            toastToggleChip.text = "Toast: OFF"
+            toastToggleChip.setTextColor(Palette.crimsonText)
+            toastToggleChip.background = pillDrawable(Palette.crimsonBg, Palette.crimsonBorder, 999)
+        }
+        if (!toastMessageInput.hasFocus()) {
+            toastMessageInput.setText(currentToastConfig.message)
+        }
+        updateToastDurationChips()
+    }
+
+    private fun updateToastDurationChips() {
+        if (!currentToastConfig.longDuration) {
+            toastShortChip.setTextColor(Palette.inkDark)
+            toastShortChip.background = pillDrawable(Palette.gold, Palette.gold, 999)
+            toastLongChip.setTextColor(Palette.textSecondary)
+            toastLongChip.background = pillDrawable(Palette.bgSecondary, Palette.borderPlum, 999)
+        } else {
+            toastLongChip.setTextColor(Palette.inkDark)
+            toastLongChip.background = pillDrawable(Palette.gold, Palette.gold, 999)
+            toastShortChip.setTextColor(Palette.textSecondary)
+            toastShortChip.background = pillDrawable(Palette.bgSecondary, Palette.borderPlum, 999)
         }
     }
 
@@ -470,25 +804,117 @@ class MainActivity : Activity(), App.ServiceStateListener {
         }
 
         urlPatternInput = styledEditText(
-            hint = "URL or wildcard (e.g. *api.example.com/verify*)",
+            hint = "URL or pattern (e.g. https://api.site.com/check)",
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
             singleLine = true
         )
+
+        val matchRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        MockRuleStore.MatchMode.entries.forEachIndexed { index, mode ->
+            val chip = TextView(this).apply {
+                text = mode.label
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener {
+                    selectedMatchMode = mode
+                    updateMatchModeVisuals()
+                }
+            }
+            matchModeViews[mode] = chip
+            matchRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                if (index > 0) marginStart = dp(8)
+            })
+        }
+        updateMatchModeVisuals()
+        val matchScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(matchRow)
+        }
+
+        val methodRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("ANY", "GET", "POST", "PUT", "DELETE").forEachIndexed { index, method ->
+            val chip = TextView(this).apply {
+                text = method
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener {
+                    selectedMethodFilter = method
+                    updateMethodFilterVisuals()
+                }
+            }
+            methodFilterViews[method] = chip
+            methodRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                if (index > 0) marginStart = dp(8)
+            })
+        }
+        updateMethodFilterVisuals()
+        val methodScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(methodRow)
+        }
 
         statusCodeInput = styledEditText(
             hint = "200",
             inputType = InputType.TYPE_CLASS_NUMBER,
             singleLine = true
-        ).apply {
-            setText("200")
-        }
+        ).apply { setText("200") }
+
+        delayMsInput = styledEditText(
+            hint = "0",
+            inputType = InputType.TYPE_CLASS_NUMBER,
+            singleLine = true
+        ).apply { setText("0") }
 
         contentTypeInput = styledEditText(
             hint = "application/json",
             inputType = InputType.TYPE_CLASS_TEXT,
             singleLine = true
+        ).apply { setText("application/json") }
+
+        val statusCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.28f).apply {
+                marginEnd = dp(6)
+            }
+            addView(fieldLabel("Status"))
+            addView(statusCodeInput)
+        }
+
+        val delayCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.28f).apply {
+                marginEnd = dp(6)
+            }
+            addView(fieldLabel("Delay (ms)"))
+            addView(delayMsInput)
+        }
+
+        val typeCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.44f)
+            addView(fieldLabel("Content-Type"))
+            addView(contentTypeInput)
+        }
+
+        val metaRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = marginTop(10)
+            addView(statusCol)
+            addView(delayCol)
+            addView(typeCol)
+        }
+
+        headersInput = styledEditText(
+            hint = "X-Custom: ok\nCache-Control: no-store",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE,
+            singleLine = false
         ).apply {
-            setText("application/json")
+            typeface = Typeface.MONOSPACE
+            minLines = 2
+            maxLines = 4
+            gravity = Gravity.TOP or Gravity.START
         }
 
         responseBodyInput = styledEditText(
@@ -502,27 +928,41 @@ class MainActivity : Activity(), App.ServiceStateListener {
             gravity = Gravity.TOP or Gravity.START
         }
 
-        val statusCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.34f).apply {
-                marginEnd = dp(8)
+        val presetsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val presets = listOf(
+            "{\"valid\":true}" to "{\"valid\":true}",
+            "{\"status\":\"ok\"}" to "{\"status\":\"ok\"}",
+            "{\"success\":true}" to "{\"success\":true,\"code\":200}"
+        )
+        presets.forEachIndexed { index, (label, payload) ->
+            val chip = TextView(this).apply {
+                text = label
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(Palette.textPrimary)
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 8)
+                setOnClickListener { responseBodyInput.setText(payload) }
             }
-            addView(fieldLabel("Status Code"))
-            addView(statusCodeInput)
+            presetsRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                if (index > 0) marginStart = dp(6)
+            })
         }
-
-        val typeCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.66f)
-            addView(fieldLabel("Content-Type"))
-            addView(contentTypeInput)
+        val formatJsonChip = TextView(this).apply {
+            text = "Format JSON"
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.gold)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = pillDrawable(Palette.amberBg, Palette.amberBorder, 8)
+            setOnClickListener { formatBodyAsJson() }
         }
-
-        val metaRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = marginTop(10)
-            addView(statusCol)
-            addView(typeCol)
+        presetsRow.addView(formatJsonChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(6)
+        })
+        val presetsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(presetsRow)
         }
 
         saveRuleButton = styledButton(
@@ -532,9 +972,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
             textColor = Palette.inkDark,
             rippleColor = Palette.rippleDark,
             iconRes = 0
-        ).apply {
-            setOnClickListener { handleSaveRule() }
-        }
+        ).apply { setOnClickListener { handleSaveRule() } }
 
         cancelRuleEditButton = styledButton(
             label = "Cancel Edit",
@@ -553,9 +991,16 @@ class MainActivity : Activity(), App.ServiceStateListener {
             addView(ruleSyncHintView)
             addView(fieldLabel("Target URL Pattern"))
             addView(urlPatternInput)
+            addView(fieldLabel("Match Mode"), marginTop(10))
+            addView(matchScroll)
+            addView(fieldLabel("HTTP Method"), marginTop(10))
+            addView(methodScroll)
             addView(metaRow)
+            addView(fieldLabel("Custom Response Headers (Key: Value)"), marginTop(10))
+            addView(headersInput)
             addView(fieldLabel("Custom Response Body"), marginTop(10))
-            addView(responseBodyInput)
+            addView(presetsScroll)
+            addView(responseBodyInput, marginTop(8))
             addView(saveRuleButton, marginTop(14))
             addView(cancelRuleEditButton, marginTop(8))
         }
@@ -574,6 +1019,45 @@ class MainActivity : Activity(), App.ServiceStateListener {
             orientation = LinearLayout.VERTICAL
             addView(formCard)
             addView(listCard, marginTop(14))
+        }
+    }
+
+    private fun updateMatchModeVisuals() {
+        for ((mode, chip) in matchModeViews) {
+            if (mode == selectedMatchMode) {
+                chip.setTextColor(Palette.inkDark)
+                chip.background = pillDrawable(Palette.gold, Palette.gold, 999)
+            } else {
+                chip.setTextColor(Palette.textSecondary)
+                chip.background = pillDrawable(Palette.bgSecondary, Palette.borderPlum, 999)
+            }
+        }
+    }
+
+    private fun updateMethodFilterVisuals() {
+        for ((method, chip) in methodFilterViews) {
+            if (method == selectedMethodFilter) {
+                chip.setTextColor(Palette.emeraldText)
+                chip.background = pillDrawable(Palette.emeraldBg, Palette.emeraldBorder, 999)
+            } else {
+                chip.setTextColor(Palette.textSecondary)
+                chip.background = pillDrawable(Palette.bgSecondary, Palette.borderPlum, 999)
+            }
+        }
+    }
+
+    private fun formatBodyAsJson() {
+        val raw = responseBodyInput.text.toString().trim()
+        if (raw.isEmpty()) return
+        runCatching {
+            val formatted = if (raw.startsWith("[")) {
+                JSONArray(raw).toString(2)
+            } else {
+                JSONObject(raw).toString(2)
+            }
+            responseBodyInput.setText(formatted)
+        }.onFailure {
+            Toast.makeText(this, "Invalid JSON body", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -604,7 +1088,9 @@ class MainActivity : Activity(), App.ServiceStateListener {
             return
         }
         val code = statusCodeInput.text.toString().trim().toIntOrNull()?.coerceIn(100, 599) ?: 200
+        val delay = delayMsInput.text.toString().trim().toLongOrNull()?.coerceIn(0L, 30_000L) ?: 0L
         val contentType = contentTypeInput.text.toString().trim().ifEmpty { "application/json" }
+        val headers = MockRuleStore.parseHeadersText(headersInput.text.toString())
         val body = responseBodyInput.text.toString()
 
         val updated = currentRules.toMutableList()
@@ -616,8 +1102,12 @@ class MainActivity : Activity(), App.ServiceStateListener {
                     id = MockRuleStore.newId(),
                     enabled = true,
                     urlPattern = pattern,
+                    matchMode = selectedMatchMode,
+                    methodFilter = selectedMethodFilter,
                     statusCode = code,
                     contentType = contentType,
+                    headers = headers,
+                    delayMs = delay,
                     responseBody = body
                 )
             )
@@ -628,8 +1118,12 @@ class MainActivity : Activity(), App.ServiceStateListener {
                 id = editId,
                 enabled = existingEnabled,
                 urlPattern = pattern,
+                matchMode = selectedMatchMode,
+                methodFilter = selectedMethodFilter,
                 statusCode = code,
                 contentType = contentType,
+                headers = headers,
+                delayMs = delay,
                 responseBody = body
             )
             if (idx >= 0) updated[idx] = newRule else updated.add(0, newRule)
@@ -648,8 +1142,14 @@ class MainActivity : Activity(), App.ServiceStateListener {
         saveRuleButton.text = "Save Rule"
         cancelRuleEditButton.visibility = View.GONE
         urlPatternInput.setText("")
+        selectedMatchMode = MockRuleStore.MatchMode.CONTAINS
+        selectedMethodFilter = "ANY"
+        updateMatchModeVisuals()
+        updateMethodFilterVisuals()
         statusCodeInput.setText("200")
+        delayMsInput.setText("0")
         contentTypeInput.setText("application/json")
+        headersInput.setText("")
         responseBodyInput.setText("")
     }
 
@@ -659,8 +1159,14 @@ class MainActivity : Activity(), App.ServiceStateListener {
         saveRuleButton.text = "Update Rule"
         cancelRuleEditButton.visibility = View.VISIBLE
         urlPatternInput.setText(rule.urlPattern)
+        selectedMatchMode = rule.matchMode
+        selectedMethodFilter = rule.methodFilter
+        updateMatchModeVisuals()
+        updateMethodFilterVisuals()
         statusCodeInput.setText(rule.statusCode.toString())
+        delayMsInput.setText(rule.delayMs.toString())
         contentTypeInput.setText(rule.contentType)
+        headersInput.setText(MockRuleStore.formatHeadersText(rule.headers))
         responseBodyInput.setText(rule.responseBody)
     }
 
@@ -668,6 +1174,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
         currentRules = MockRuleStore.load(this, boundService)
         rulesTabBtn.text = "Rules (${currentRules.size})"
         rulesListHeading.text = "Saved Rules (${currentRules.size})"
+        statRulesPill.text = "Rules ${currentRules.size}"
 
         if (boundService != null) {
             ruleSyncHintView.setTextColor(Palette.emeraldText)
@@ -707,11 +1214,11 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
         currentRules.forEachIndexed { index, rule ->
             if (index > 0) rulesListContainer.addView(rowDivider())
-            rulesListContainer.addView(buildRuleRow(rule))
+            rulesListContainer.addView(buildRuleRow(index, rule))
         }
     }
 
-    private fun buildRuleRow(rule: MockRuleStore.Rule): LinearLayout {
+    private fun buildRuleRow(index: Int, rule: MockRuleStore.Rule): LinearLayout {
         val toggleChip = TextView(this).apply {
             text = if (rule.enabled) "ON" else "OFF"
             textSize = 11f
@@ -733,56 +1240,58 @@ class MainActivity : Activity(), App.ServiceStateListener {
             }
         }
 
+        val methodChip = TextView(this).apply {
+            text = rule.methodFilter
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.textPrimary)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 999)
+        }
+
         val statusChip = TextView(this).apply {
-            text = "HTTP ${rule.statusCode}"
-            textSize = 11f
+            text = "${rule.statusCode}"
+            textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Palette.gold)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             background = pillDrawable(Palette.amberBg, Palette.amberBorder, 999)
         }
 
-        val editAction = TextView(this).apply {
-            text = "Edit"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Palette.textPrimary)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 8)
-            setOnClickListener { startEditRule(rule) }
+        val modeChip = TextView(this).apply {
+            text = rule.matchMode.label
+            textSize = 10.5f
+            setTextColor(Palette.textSecondary)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = pillDrawable(Palette.bgHeader, Palette.borderPlum, 999)
         }
 
-        val deleteAction = TextView(this).apply {
-            text = "Delete"
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Palette.crimsonText)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = pillDrawable(Palette.crimsonBg, Palette.crimsonBorder, 8)
-            setOnClickListener {
-                val updated = currentRules.filterNot { it.id == rule.id }
-                if (editingRuleId == rule.id) resetRuleForm()
-                MockRuleStore.save(this@MainActivity, boundService, updated)
-                refreshRules()
-            }
-        }
-
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
-        }
-
-        val topRow = LinearLayout(this).apply {
+        val topChipsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(toggleChip)
-            addView(statusChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginStart = dp(8)
-            })
-            addView(spacer)
-            addView(editAction, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(8)
-            })
-            addView(deleteAction)
+            addView(methodChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+            addView(statusChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+            addView(modeChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+            if (rule.headers.isNotEmpty()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "+${rule.headers.size}H"
+                    textSize = 10.5f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Palette.emeraldText)
+                    setPadding(dp(7), dp(4), dp(7), dp(4))
+                    background = pillDrawable(Palette.emeraldBg, Palette.emeraldBorder, 999)
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+            }
+            if (rule.delayMs > 0L) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "${rule.delayMs}ms"
+                    textSize = 10.5f
+                    setTextColor(Palette.textSecondary)
+                    setPadding(dp(7), dp(4), dp(7), dp(4))
+                    background = pillDrawable(Palette.bgHeader, Palette.borderPlum, 999)
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginStart = dp(6) })
+            }
         }
 
         val urlView = TextView(this).apply {
@@ -802,15 +1311,70 @@ class MainActivity : Activity(), App.ServiceStateListener {
             setTextColor(Palette.textSecondary)
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, dp(8))
+        }
+
+        val upBtn = smallRuleAction("↑", Palette.textSecondary, index > 0) {
+            val updated = currentRules.toMutableList()
+            Collections.swap(updated, index, index - 1)
+            MockRuleStore.save(this, boundService, updated)
+            refreshRules()
+        }
+        val downBtn = smallRuleAction("↓", Palette.textSecondary, index < currentRules.lastIndex) {
+            val updated = currentRules.toMutableList()
+            Collections.swap(updated, index, index + 1)
+            MockRuleStore.save(this, boundService, updated)
+            refreshRules()
+        }
+        val dupBtn = smallRuleAction("Dup", Palette.textPrimary, true) {
+            val updated = currentRules.toMutableList()
+            updated.add(index + 1, rule.copy(id = MockRuleStore.newId()))
+            MockRuleStore.save(this, boundService, updated)
+            refreshRules()
+        }
+        val editBtn = smallRuleAction("Edit", Palette.gold, true) { startEditRule(rule) }
+        val delBtn = smallRuleAction("Del", Palette.crimsonText, true) {
+            val updated = currentRules.filterNot { it.id == rule.id }
+            if (editingRuleId == rule.id) resetRuleForm()
+            MockRuleStore.save(this, boundService, updated)
+            refreshRules()
+        }
+
+        val actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            addView(upBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+            addView(downBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+            addView(dupBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+            addView(editBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
+            addView(delBtn)
         }
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(0, dp(12), 0, dp(12))
-            addView(topRow)
+            addView(topChipsRow)
             addView(urlView)
             addView(previewView)
+            addView(actionBar)
         }
+    }
+
+    private fun smallRuleAction(
+        label: String,
+        textColor: Int,
+        enabled: Boolean,
+        onClick: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        textSize = 11.5f
+        typeface = Typeface.DEFAULT_BOLD
+        alpha = if (enabled) 1f else 0.35f
+        isEnabled = enabled
+        setTextColor(textColor)
+        setPadding(dp(10), dp(5), dp(10), dp(5))
+        background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 8)
+        if (enabled) setOnClickListener { onClick() }
     }
 
     private fun buildLogsTab(): LinearLayout {
@@ -1149,6 +1713,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
     private fun refreshLogs() {
         cachedLogs = LogStore.readAll(this)
         logsTabBtn.text = "Logs (${cachedLogs.size})"
+        statLogsPill.text = "Logs ${cachedLogs.size}"
         renderLogEntries()
     }
 
@@ -1323,18 +1888,32 @@ class MainActivity : Activity(), App.ServiceStateListener {
         Toast.makeText(this, "Copied ${visible.size} log entries", Toast.LENGTH_SHORT).show()
     }
 
-    private fun createRoundedMascot(sizeDp: Int, borderDp: Float): ImageView {
+    private fun createRoundedMascot(sizeDp: Int, borderDp: Float): FrameLayout {
         val px = dp(sizeDp)
-        return ImageView(this).apply {
+        val strokePx = dp(borderDp.toInt().coerceAtLeast(1))
+        val image = ImageView(this).apply {
             setImageResource(R.drawable.mascot_avatar)
             scaleType = ImageView.ScaleType.CENTER_CROP
-            val pad = dp(borderDp.toInt().coerceAtLeast(1))
-            setPadding(pad, pad, pad, pad)
+            scaleX = 1.22f
+            scaleY = 1.22f
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val ringOverlay = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Palette.bgHeader)
-                setStroke(dp(borderDp.toInt().coerceAtLeast(1)), Palette.gold)
+                setColor(Color.TRANSPARENT)
+                setStroke(strokePx, Palette.gold)
             }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        return FrameLayout(this).apply {
+            setBackgroundColor(Palette.mascotBg)
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
                     outline.setOval(0, 0, view.width, view.height)
@@ -1342,6 +1921,8 @@ class MainActivity : Activity(), App.ServiceStateListener {
             }
             clipToOutline = true
             layoutParams = LinearLayout.LayoutParams(px, px)
+            addView(image)
+            addView(ringOverlay)
         }
     }
 
@@ -1468,6 +2049,8 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
     override fun onResume() {
         super.onResume()
+        refreshHookToggles()
+        refreshToastConfig()
         refreshRules()
         refreshLogConfig()
         refreshLogs()
@@ -1512,6 +2095,8 @@ class MainActivity : Activity(), App.ServiceStateListener {
                     service.scope.joinToString("\n")
                 }
             }
+            refreshHookToggles()
+            refreshToastConfig()
             refreshRules()
             refreshLogConfig()
         }

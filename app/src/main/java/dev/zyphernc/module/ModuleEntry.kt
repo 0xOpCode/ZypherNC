@@ -85,9 +85,21 @@ class ModuleEntry : XposedModule() {
     @Volatile
     private var logConfig: MockRuleStore.LogConfig = MockRuleStore.LogConfig()
 
+    @Volatile
+    private var toastConfig: MockRuleStore.ToastConfig = MockRuleStore.ToastConfig()
+
+    @Volatile
+    private var hookToggles: Map<String, Boolean> = emptyMap()
+
+    private val bypassMock = ThreadLocal<Boolean>()
+
     private external fun nativeIsReady(): Boolean
 
+    private external fun nativeSetEnabled(enabled: Boolean)
+
     private external fun nativeConfigure(nativeLibDir: String, libNamesCsv: String)
+
+    private fun isHookEnabled(key: String): Boolean = hookToggles[key] ?: true
 
     fun onNativeLog(level: Int, message: String) {
         if (message.startsWith("Hooked native ")) {
@@ -137,6 +149,9 @@ class ModuleEntry : XposedModule() {
                 System.loadLibrary("zypher_native")
             }
             emitLog(Log.INFO, "Native engine loaded (ready=${nativeIsReady()})")
+            if (nativeIsReady()) {
+                nativeSetEnabled(isHookEnabled(MockRuleStore.HOOK_NATIVE_IS_VALID))
+            }
         }.onFailure { err ->
             emitLog(Log.ERROR, "Failed to load $NATIVE_LIB_FILE", err)
         }
@@ -221,6 +236,11 @@ class ModuleEntry : XposedModule() {
             val prefs = getRemotePreferences(MockRuleStore.REMOTE_PREFS_GROUP)
             mockRules = MockRuleStore.decode(prefs.getString(MockRuleStore.KEY_RULES_JSON, null))
             logConfig = MockRuleStore.decodeLogConfig(prefs.getString(MockRuleStore.KEY_LOG_CONFIG_JSON, null))
+            toastConfig = MockRuleStore.decodeToastConfig(prefs.getString(MockRuleStore.KEY_TOAST_CONFIG_JSON, null))
+            hookToggles = MockRuleStore.decodeHookToggles(prefs.getString(MockRuleStore.KEY_HOOK_TOGGLES_JSON, null))
+            if (nativeIsReady()) {
+                nativeSetEnabled(isHookEnabled(MockRuleStore.HOOK_NATIVE_IS_VALID))
+            }
             emitLog(Log.INFO, "Loaded ${mockRules.size} HTTP mock rules", category = LogStore.CAT_HTTP_MOCK)
             prefs.registerOnSharedPreferenceChangeListener { shared, key ->
                 when (key) {
@@ -230,6 +250,15 @@ class ModuleEntry : XposedModule() {
                     }
                     MockRuleStore.KEY_LOG_CONFIG_JSON -> {
                         logConfig = MockRuleStore.decodeLogConfig(shared.getString(MockRuleStore.KEY_LOG_CONFIG_JSON, null))
+                    }
+                    MockRuleStore.KEY_TOAST_CONFIG_JSON -> {
+                        toastConfig = MockRuleStore.decodeToastConfig(shared.getString(MockRuleStore.KEY_TOAST_CONFIG_JSON, null))
+                    }
+                    MockRuleStore.KEY_HOOK_TOGGLES_JSON -> {
+                        hookToggles = MockRuleStore.decodeHookToggles(shared.getString(MockRuleStore.KEY_HOOK_TOGGLES_JSON, null))
+                        if (nativeIsReady()) {
+                            nativeSetEnabled(isHookEnabled(MockRuleStore.HOOK_NATIVE_IS_VALID))
+                        }
                     }
                 }
             }
@@ -248,20 +277,36 @@ class ModuleEntry : XposedModule() {
                 hook(m)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
+                        if (bypassMock.get() == true) {
+                            return@intercept chain.proceed()
+                        }
                         val url = chain.thisObject as? URL ?: return@intercept chain.proceed()
                         val proto = url.protocol
                         if (proto != "http" && proto != "https") {
                             return@intercept chain.proceed()
                         }
                         val urlStr = url.toString()
-                        val rule = MockRuleStore.findMatch(mockRules, urlStr)
-                        if (rule == null) {
+                        val proxyArg = chain.args.getOrNull(0) as? Proxy
+                        if (!isHookEnabled(MockRuleStore.HOOK_HTTP_MOCK)) {
                             if (logConfig.allows(LogStore.CAT_HTTP_RAW)) {
                                 emitLog(Log.INFO, "HTTP $urlStr", category = LogStore.CAT_HTTP_RAW)
                             }
                             return@intercept chain.proceed()
                         }
-                        MockHttpsURLConnection(url, rule) { method, targetUrl, reqBytes ->
+                        val matches = MockRuleStore.findMatches(mockRules, urlStr)
+                        if (matches.isEmpty()) {
+                            if (logConfig.allows(LogStore.CAT_HTTP_RAW)) {
+                                emitLog(Log.INFO, "HTTP $urlStr", category = LogStore.CAT_HTTP_RAW)
+                            }
+                            return@intercept chain.proceed()
+                        }
+                        MockHttpsURLConnection(
+                            url = url,
+                            candidateRules = matches,
+                            proxy = proxyArg,
+                            bypassProvider = { bypassMock.set(true) },
+                            clearBypassProvider = { bypassMock.remove() }
+                        ) { method, targetUrl, reqBytes, rule ->
                             emitLog(
                                 Log.INFO,
                                 "MOCK $method $targetUrl -> HTTP ${rule.statusCode} (req=${reqBytes}B, resp=${rule.responseBody.length}c)",
@@ -340,14 +385,15 @@ class ModuleEntry : XposedModule() {
                     if (activity != null) {
                         captureContext(activity)
                         tryHookAll(activity.javaClass.classLoader, reportMiss = false)
-                        if (toastShown.compareAndSet(false, true)) {
-                            val msg = if (hookedLabels.isNotEmpty()) {
-                                "ZypherNC: Hooked ${hookedLabels.sorted().joinToString(", ")}"
-                            } else {
-                                "ZypherNC: Targets not found"
-                            }
+                        if (toastConfig.enabled && toastShown.compareAndSet(false, true)) {
+                            val hooksText = hookedLabels.sorted().joinToString(", ").ifEmpty { "none" }
+                            val msg = toastConfig.message
+                                .replace("{hooks}", hooksText)
+                                .replace("{pkg}", processLabel)
+                                .replace("{count}", hookedLabels.size.toString())
+                            val duration = if (toastConfig.longDuration) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
                             Handler(Looper.getMainLooper()).post {
-                                Toast.makeText(activity, msg, Toast.LENGTH_LONG).show()
+                                Toast.makeText(activity, msg, duration).show()
                             }
                         }
                     }
@@ -396,6 +442,9 @@ class ModuleEntry : XposedModule() {
                 hook(method)
                     .setExceptionMode(ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
+                        if (!isHookEnabled(spec.label)) {
+                            return@intercept chain.proceed()
+                        }
                         val argsText = runCatching { chain.args.joinToString(", ") }.getOrElse { "?" }
                         val resultValue = if (spec.writeSessionOnCall) {
                             writeNativeSession(chain.args.getOrNull(0)?.toString(), chain.thisObject)

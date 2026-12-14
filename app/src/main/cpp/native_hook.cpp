@@ -1,4 +1,5 @@
 #include <android/log.h>
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -66,6 +67,7 @@ std::unordered_set<uintptr_t> gHookedAddrs;
 std::unordered_set<std::string> gScannedLibs;
 HookSlot gSlots[kMaxSlots];
 int gNextSlot = 0;
+std::atomic<bool> gNativeHookEnabled{true};
 
 void enqueueLog(int level, const std::string &msg) {
     __android_log_print(level, kLogTag, "%s", msg.c_str());
@@ -136,7 +138,12 @@ void ensureLogWorker() {
 }
 
 template <int Slot>
-bool replaceIsValidSlot(uintptr_t, uintptr_t, uintptr_t, uintptr_t) {
+bool replaceIsValidSlot(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    if (!gNativeHookEnabled.load(std::memory_order_relaxed) && gSlots[Slot].orig != nullptr) {
+        auto origFn = reinterpret_cast<bool (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t)>(
+            gSlots[Slot].orig);
+        return origFn(a0, a1, a2, a3);
+    }
     enqueueLog(ANDROID_LOG_INFO, "CALL isValid() -> true [" + gSlots[Slot].label + "]");
     return true;
 }
@@ -417,6 +424,11 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
 extern "C" JNIEXPORT jboolean JNICALL
 Java_dev_zyphernc_module_ModuleEntry_nativeIsReady(JNIEnv *, jobject) {
     return gHookFunc != nullptr ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_zyphernc_module_ModuleEntry_nativeSetEnabled(JNIEnv *, jobject, jboolean enabled) {
+    gNativeHookEnabled.store(enabled == JNI_TRUE, std::memory_order_relaxed);
 }
 
 extern "C" JNIEXPORT void JNICALL
