@@ -8,16 +8,36 @@ import java.util.concurrent.CopyOnWriteArraySet
 
 object LogStore {
     private const val FILE_NAME = "zyphernc_logs.jsonl"
-    private const val MAX_ENTRIES = 400
+    private const val MAX_ENTRIES = 500
     private val lock = Any()
     private val listeners = CopyOnWriteArraySet<() -> Unit>()
+
+    const val CAT_JAVA = "java"
+    const val CAT_NATIVE = "native"
+    const val CAT_HTTP_MOCK = "http_mock"
+    const val CAT_HTTP_RAW = "http_all"
+    const val CAT_LIBS = "libs"
+    const val CAT_SERVICE = "service"
 
     data class Entry(
         val timestamp: Long,
         val level: String,
         val process: String,
-        val message: String
+        val message: String,
+        val category: String = inferCategory(message)
     )
+
+    fun inferCategory(message: String): String = when {
+        message.startsWith("MOCK ") || message.contains("HTTP mock rules") -> CAT_HTTP_MOCK
+        message.startsWith("HTTP ") -> CAT_HTTP_RAW
+        message.startsWith("Lib dir") || message.startsWith("APK lib") || message.startsWith("No .so libs") -> CAT_LIBS
+        message.startsWith("native_init") || message.startsWith("Scanning ELF") ||
+            message.startsWith("Hooked native") || message.startsWith("Failed native") ||
+            message.startsWith("CALL isValid") || message.startsWith("Native engine") ||
+            message.startsWith("Hook slot") -> CAT_NATIVE
+        message.startsWith("Service bound") || message.startsWith("Xposed service") -> CAT_SERVICE
+        else -> CAT_JAVA
+    }
 
     fun addListener(listener: () -> Unit) {
         listeners.add(listener)
@@ -58,12 +78,15 @@ object LogStore {
             if (trimmed.isEmpty()) return@forEachLine
             runCatching {
                 val obj = JSONObject(trimmed)
+                val msg = obj.optString("msg", "")
+                val cat = obj.optString("cat", "").ifBlank { inferCategory(msg) }
                 list.add(
                     Entry(
                         timestamp = obj.optLong("ts", 0L),
                         level = obj.optString("lvl", "I"),
                         process = obj.optString("proc", "unknown"),
-                        message = obj.optString("msg", "")
+                        message = msg,
+                        category = cat
                     )
                 )
             }
@@ -80,6 +103,7 @@ object LogStore {
                     put("lvl", e.level)
                     put("proc", e.process)
                     put("msg", e.message)
+                    put("cat", e.category)
                 }
                 append(obj.toString())
                 append('\n')
@@ -97,6 +121,7 @@ object LogStore {
                     put("lvl", e.level)
                     put("proc", e.process)
                     put("msg", e.message)
+                    put("cat", e.category)
                 }
             )
         }
@@ -108,12 +133,15 @@ object LogStore {
         val out = ArrayList<Entry>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.getJSONObject(i)
+            val msg = obj.optString("msg", "")
+            val cat = obj.optString("cat", "").ifBlank { inferCategory(msg) }
             out.add(
                 Entry(
                     timestamp = obj.optLong("ts", System.currentTimeMillis()),
                     level = obj.optString("lvl", "I"),
                     process = obj.optString("proc", "unknown"),
-                    message = obj.optString("msg", "")
+                    message = msg,
+                    category = cat
                 )
             )
         }

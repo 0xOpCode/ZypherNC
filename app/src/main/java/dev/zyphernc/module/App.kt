@@ -36,33 +36,41 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
     override fun onServiceBind(service: XposedService) {
         Companion.service = service
         MockRuleStore.load(this, service)
-        LogStore.appendBatch(
-            this,
-            listOf(
-                LogStore.Entry(
-                    timestamp = System.currentTimeMillis(),
-                    level = "I",
-                    process = packageName,
-                    message = "Service bound: ${service.frameworkName} ${service.frameworkVersion} (API ${service.apiVersion})"
+        val logCfg = MockRuleStore.loadLogConfig(this, service)
+        if (logCfg.allows(LogStore.CAT_SERVICE)) {
+            LogStore.appendBatch(
+                this,
+                listOf(
+                    LogStore.Entry(
+                        timestamp = System.currentTimeMillis(),
+                        level = "I",
+                        process = packageName,
+                        message = "Service bound: ${service.frameworkName} ${service.frameworkVersion} (API ${service.apiVersion})",
+                        category = LogStore.CAT_SERVICE
+                    )
                 )
             )
-        )
+        }
         listeners.forEach { it.onServiceStateChanged(service) }
     }
 
     override fun onServiceDied(service: XposedService) {
         Companion.service = null
-        LogStore.appendBatch(
-            this,
-            listOf(
-                LogStore.Entry(
-                    timestamp = System.currentTimeMillis(),
-                    level = "W",
-                    process = packageName,
-                    message = "Xposed service disconnected"
+        val logCfg = MockRuleStore.loadLogConfig(this, null)
+        if (logCfg.allows(LogStore.CAT_SERVICE)) {
+            LogStore.appendBatch(
+                this,
+                listOf(
+                    LogStore.Entry(
+                        timestamp = System.currentTimeMillis(),
+                        level = "W",
+                        process = packageName,
+                        message = "Xposed service disconnected",
+                        category = LogStore.CAT_SERVICE
+                    )
                 )
             )
-        )
+        }
         listeners.forEach { it.onServiceStateChanged(null) }
     }
 }

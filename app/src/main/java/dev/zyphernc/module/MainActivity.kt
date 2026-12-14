@@ -14,14 +14,17 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -100,10 +103,20 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
     private lateinit var logsListContainer: LinearLayout
     private lateinit var logsCountSummary: TextView
+    private lateinit var loggingToggleChip: TextView
+    private lateinit var checklistDropdownBtn: TextView
+    private lateinit var checklistPanel: LinearLayout
+    private lateinit var logSearchInput: EditText
     private val filterViews = LinkedHashMap<String?, TextView>()
+    private val categoryFilterViews = LinkedHashMap<String?, TextView>()
+    private val checklistIndicators = LinkedHashMap<String, TextView>()
 
     private var activeTab = Tab.OVERVIEW
     private var activeLevelFilter: String? = null
+    private var activeCategoryFilter: String? = null
+    private var logSearchQuery: String = ""
+    private var checklistExpanded = false
+    private var currentLogConfig = MockRuleStore.LogConfig()
     private var cachedLogs: List<LogStore.Entry> = emptyList()
     private var currentRules: List<MockRuleStore.Rule> = emptyList()
     private var editingRuleId: String? = null
@@ -189,6 +202,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
         setContentView(root)
         updateTabVisuals()
         refreshRules()
+        refreshLogConfig()
         refreshLogs()
         runUpdateCheck()
     }
@@ -805,20 +819,69 @@ class MainActivity : Activity(), App.ServiceStateListener {
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Palette.gold)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        val filterRow = LinearLayout(this).apply {
+        loggingToggleChip = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            setOnClickListener {
+                val updated = currentLogConfig.copy(enabled = !currentLogConfig.enabled)
+                saveAndApplyLogConfig(updated)
+            }
+        }
+
+        val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(10), 0, dp(12))
+            gravity = Gravity.CENTER_VERTICAL
+            addView(logsCountSummary)
+            addView(loggingToggleChip)
         }
 
-        val filters = listOf(
+        checklistDropdownBtn = TextView(this).apply {
+            textSize = 12.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.textPrimary)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 12)
+            setOnClickListener {
+                checklistExpanded = !checklistExpanded
+                updateChecklistDropdownVisuals()
+            }
+        }
+
+        checklistPanel = buildChecklistPanel().apply {
+            visibility = View.GONE
+        }
+
+        logSearchInput = styledEditText(
+            hint = "Search logs (URL, symbol, class, process)...",
+            inputType = InputType.TYPE_CLASS_TEXT,
+            singleLine = true
+        ).apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    logSearchQuery = s?.toString()?.trim().orEmpty()
+                    renderLogEntries()
+                }
+            })
+        }
+
+        val levelRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(8))
+        }
+
+        val levelFilters = listOf(
             null to "All",
             "I" to "Info",
             "W" to "Warn",
             "E" to "Error"
         )
-        for ((index, pair) in filters.withIndex()) {
+        for ((index, pair) in levelFilters.withIndex()) {
             val (level, label) = pair
             val chip = TextView(this).apply {
                 text = label
@@ -838,9 +901,51 @@ class MainActivity : Activity(), App.ServiceStateListener {
                 if (index > 0) marginStart = dp(8)
             }
             filterViews[level] = chip
-            filterRow.addView(chip, lp)
+            levelRow.addView(chip, lp)
         }
         updateFilterVisuals()
+
+        val catRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val catFilters = listOf(
+            null to "All Sources",
+            LogStore.CAT_JAVA to "Java",
+            LogStore.CAT_NATIVE to "Native",
+            LogStore.CAT_HTTP_MOCK to "HTTP Mock",
+            LogStore.CAT_HTTP_RAW to "HTTP Raw",
+            LogStore.CAT_LIBS to "Libs",
+            LogStore.CAT_SERVICE to "Service"
+        )
+        for ((index, pair) in catFilters.withIndex()) {
+            val (cat, label) = pair
+            val chip = TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                setOnClickListener {
+                    activeCategoryFilter = cat
+                    updateCategoryFilterVisuals()
+                    renderLogEntries()
+                }
+            }
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (index > 0) marginStart = dp(8)
+            }
+            categoryFilterViews[cat] = chip
+            catRow.addView(chip, lp)
+        }
+        updateCategoryFilterVisuals()
+
+        val catScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 0, 0, dp(12))
+            addView(catRow)
+        }
 
         val refreshBtn = compactActionButton("Refresh", R.drawable.ic_refresh, Palette.textPrimary) {
             refreshLogs()
@@ -862,8 +967,12 @@ class MainActivity : Activity(), App.ServiceStateListener {
         }
 
         val controlsCard = cardContainer().apply {
-            addView(logsCountSummary)
-            addView(filterRow)
+            addView(headerRow)
+            addView(checklistDropdownBtn, marginTop(10))
+            addView(checklistPanel, marginTop(8))
+            addView(logSearchInput, marginTop(10))
+            addView(levelRow)
+            addView(catScroll)
             addView(actionRow)
         }
 
@@ -875,6 +984,113 @@ class MainActivity : Activity(), App.ServiceStateListener {
             orientation = LinearLayout.VERTICAL
             addView(controlsCard)
             addView(logsListContainer, marginTop(14))
+        }
+    }
+
+    private fun buildChecklistPanel(): LinearLayout {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = pillDrawable(Palette.bgHeader, Palette.borderSoft, 14)
+        }
+
+        MockRuleStore.ALL_CATEGORY_SPECS.forEachIndexed { index, (key, title, desc) ->
+            if (index > 0) container.addView(rowDivider())
+
+            val checkBadge = TextView(this).apply {
+                textSize = 11f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(24))
+            }
+            checklistIndicators[key] = checkBadge
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginStart = dp(10)
+                }
+                addView(TextView(this@MainActivity).apply {
+                    text = title
+                    textSize = 13f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Palette.textPrimary)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = desc
+                    textSize = 11.5f
+                    setTextColor(Palette.textSecondary)
+                })
+            }
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(2), dp(9), dp(2), dp(9))
+                addView(checkBadge)
+                addView(textCol)
+                setOnClickListener {
+                    val nextCats = currentLogConfig.categories.toMutableSet()
+                    if (!nextCats.add(key)) nextCats.remove(key)
+                    saveAndApplyLogConfig(currentLogConfig.copy(categories = nextCats))
+                }
+            }
+            container.addView(row)
+        }
+        return container
+    }
+
+    private fun saveAndApplyLogConfig(config: MockRuleStore.LogConfig) {
+        currentLogConfig = config
+        MockRuleStore.saveLogConfig(this, boundService, config)
+        updateChecklistDropdownVisuals()
+    }
+
+    private fun refreshLogConfig() {
+        currentLogConfig = MockRuleStore.loadLogConfig(this, boundService)
+        updateChecklistDropdownVisuals()
+    }
+
+    private fun updateChecklistDropdownVisuals() {
+        if (currentLogConfig.enabled) {
+            loggingToggleChip.text = "Logging: ON"
+            loggingToggleChip.setTextColor(Palette.emeraldText)
+            loggingToggleChip.background = pillDrawable(Palette.emeraldBg, Palette.emeraldBorder, 999)
+        } else {
+            loggingToggleChip.text = "Logging: OFF"
+            loggingToggleChip.setTextColor(Palette.crimsonText)
+            loggingToggleChip.background = pillDrawable(Palette.crimsonBg, Palette.crimsonBorder, 999)
+        }
+
+        val activeCount = currentLogConfig.categories.size
+        val totalCount = MockRuleStore.ALL_CATEGORY_SPECS.size
+        val arrow = if (checklistExpanded) "▲" else "▼"
+        checklistDropdownBtn.text = "Log Sources Checklist ($activeCount/$totalCount)  $arrow"
+        checklistPanel.visibility = if (checklistExpanded) View.VISIBLE else View.GONE
+
+        for ((key, badge) in checklistIndicators) {
+            val checked = key in currentLogConfig.categories
+            if (checked) {
+                badge.text = "✓"
+                badge.setTextColor(Palette.inkDark)
+                badge.background = pillDrawable(Palette.gold, Palette.gold, 7)
+            } else {
+                badge.text = ""
+                badge.background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 7)
+            }
+        }
+    }
+
+    private fun updateCategoryFilterVisuals() {
+        for ((cat, chip) in categoryFilterViews) {
+            val selected = cat == activeCategoryFilter
+            if (selected) {
+                chip.setTextColor(Palette.inkDark)
+                chip.background = pillDrawable(Palette.gold, Palette.gold, 999)
+            } else {
+                chip.setTextColor(Palette.textSecondary)
+                chip.background = pillDrawable(Palette.bgSecondary, Palette.borderPlum, 999)
+            }
         }
     }
 
@@ -936,8 +1152,13 @@ class MainActivity : Activity(), App.ServiceStateListener {
         renderLogEntries()
     }
 
-    private fun filteredLogs(): List<LogStore.Entry> =
-        if (activeLevelFilter == null) cachedLogs else cachedLogs.filter { it.level == activeLevelFilter }
+    private fun filteredLogs(): List<LogStore.Entry> = cachedLogs.filter { entry ->
+        (activeLevelFilter == null || entry.level == activeLevelFilter) &&
+            (activeCategoryFilter == null || entry.category == activeCategoryFilter) &&
+            (logSearchQuery.isEmpty() ||
+                entry.message.contains(logSearchQuery, ignoreCase = true) ||
+                entry.process.contains(logSearchQuery, ignoreCase = true))
+    }
 
     private fun renderLogEntries() {
         val visible = filteredLogs().take(150)
@@ -993,6 +1214,24 @@ class MainActivity : Activity(), App.ServiceStateListener {
             background = pillDrawable(badgeFill, badgeStroke, 6)
         }
 
+        val catLabel = when (entry.category) {
+            LogStore.CAT_NATIVE -> "NATV"
+            LogStore.CAT_HTTP_MOCK -> "MOCK"
+            LogStore.CAT_HTTP_RAW -> "HTTP"
+            LogStore.CAT_LIBS -> "LIBS"
+            LogStore.CAT_SERVICE -> "SVC"
+            else -> "JAVA"
+        }
+
+        val catChip = TextView(this).apply {
+            text = catLabel
+            textSize = 10f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.gold)
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 6)
+        }
+
         val timeView = TextView(this).apply {
             text = timeFormat.format(Date(entry.timestamp))
             textSize = 11f
@@ -1006,6 +1245,8 @@ class MainActivity : Activity(), App.ServiceStateListener {
             textSize = 11f
             setTextColor(Palette.textSecondary)
             gravity = Gravity.END
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -1013,6 +1254,9 @@ class MainActivity : Activity(), App.ServiceStateListener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(levelChip)
+            addView(catChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(6)
+            })
             addView(timeView)
             addView(procView)
         }
@@ -1027,12 +1271,40 @@ class MainActivity : Activity(), App.ServiceStateListener {
             setLineSpacing(dp(2).toFloat(), 1f)
         }
 
-        return LinearLayout(this).apply {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), dp(12), dp(4), dp(12))
             addView(metaRow)
             addView(messageView)
         }
+
+        if (entry.category == LogStore.CAT_HTTP_RAW && entry.message.startsWith("HTTP ")) {
+            val capturedUrl = entry.message.removePrefix("HTTP ").trim()
+            val quickMockBtn = TextView(this).apply {
+                text = "+ Create Mock Rule"
+                textSize = 11.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Palette.inkDark)
+                setPadding(dp(10), dp(5), dp(10), dp(5))
+                background = pillDrawable(Palette.gold, Palette.gold, 8)
+                setOnClickListener {
+                    resetRuleForm()
+                    urlPatternInput.setText(capturedUrl)
+                    switchTab(Tab.RULES)
+                }
+            }
+            row.addView(
+                quickMockBtn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(8)
+                }
+            )
+        }
+
+        return row
     }
 
     private data class Quad(val a: String, val b: Int, val c: Int, val d: Int)
@@ -1197,6 +1469,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
     override fun onResume() {
         super.onResume()
         refreshRules()
+        refreshLogConfig()
         refreshLogs()
         val apk = downloadedApk
         if (apk != null && apk.exists() && AppUpdater.canInstallPackages(this)) {
@@ -1240,6 +1513,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
                 }
             }
             refreshRules()
+            refreshLogConfig()
         }
     }
 
