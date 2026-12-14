@@ -23,6 +23,7 @@ object MockRuleStore {
     const val HOOK_MANUAL_MODE = "manualMode"
     const val HOOK_NATIVE_IS_VALID = "native_isValid"
     const val HOOK_HTTP_MOCK = "http_mock"
+    const val HOOK_AIM_SLIDERS = "aim_sliders"
 
     data class HookMeta(
         val key: String,
@@ -38,7 +39,8 @@ object MockRuleStore {
         HookMeta(HOOK_VERIFY_LIB, "JAVA", "MainActivity.verifyLib", "Returns true on com.gLoader.MainActivity"),
         HookMeta(HOOK_MANUAL_MODE, "JAVA", "MainActivity.manualMode", "Writes native_session.bin (1GOL, 0600) -> true"),
         HookMeta(HOOK_NATIVE_IS_VALID, "NATV", "Native ELF isValid", "Scans scoped .so files and returns true"),
-        HookMeta(HOOK_HTTP_MOCK, "HTTP", "URL.openConnection Mock", "Intercepts HTTP/HTTPS using saved rules")
+        HookMeta(HOOK_HTTP_MOCK, "HTTP", "URL.openConnection Mock", "Intercepts HTTP/HTTPS using saved rules"),
+        HookMeta(HOOK_AIM_SLIDERS, "UI", "Aim Range & Distance", "aim_range: 150/300, aim_distance: 200/500")
     )
 
     val DEFAULT_CATEGORIES: Set<String> = setOf(

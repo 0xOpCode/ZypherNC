@@ -11,17 +11,26 @@ import android.os.Handler
 import android.os.Looper
 import android.system.Os
 import android.util.Log
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import dalvik.system.BaseDexClassLoader
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.reflect.Modifier
 import java.net.Proxy
 import java.net.URL
+import java.util.ArrayDeque
+import java.util.Collections
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
@@ -38,6 +47,25 @@ class ModuleEntry : XposedModule() {
         val writeSessionOnCall: Boolean = false
     )
 
+    private data class SliderOverrideSpec(
+        val seekBarIdName: String,
+        val labelIdName: String,
+        val origMax: Int,
+        val origDefault: Int,
+        val newMax: Int,
+        val newDefault: Int
+    )
+
+    private data class SliderResIds(
+        val aimRange: Int,
+        val valueRange: Int,
+        val aimDistance: Int,
+        val valueDistance: Int
+    ) {
+        val hasAny: Boolean
+            get() = aimRange != 0 || valueRange != 0 || aimDistance != 0 || valueDistance != 0
+    }
+
     companion object {
         private const val TAG = "ZypherNC"
         private const val MAX_QUEUE = 150
@@ -45,6 +73,10 @@ class ModuleEntry : XposedModule() {
         private const val SESSION_FILE_NAME = "native_session.bin"
         private val SESSION_MAGIC = byteArrayOf(0x31, 0x47, 0x4F, 0x4C)
         private val LOGS_URI: Uri = Uri.parse("content://dev.zyphernc.module.logs")
+        private val SLIDER_SPECS = listOf(
+            SliderOverrideSpec("aim_range", "ValueRange", 120, 100, 300, 150),
+            SliderOverrideSpec("aim_distance", "ValueDistance", 150, 120, 500, 200)
+        )
         private val SPECS = listOf(
             HookSpec("verifyPayload", "com.gCore.core.NativeCore", "verifyPayload"),
             HookSpec("verifyApk", "com.gLoader.MainActivity", "verifyApk"),
@@ -92,6 +124,14 @@ class ModuleEntry : XposedModule() {
     private var hookToggles: Map<String, Boolean> = emptyMap()
 
     private val bypassMock = ThreadLocal<Boolean>()
+    private val inSliderGuard = ThreadLocal<Boolean>()
+    private val inflateDepth = ThreadLocal<Int>()
+    private val sliderIdsByRes = ConcurrentHashMap<Int, SliderResIds>()
+    private val appliedSliderViews: MutableSet<View> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+    private val appliedSetProgressOnce: MutableSet<View> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+    private val loggedSliders = ConcurrentHashMap.newKeySet<String>()
 
     private external fun nativeIsReady(): Boolean
 
@@ -133,6 +173,7 @@ class ModuleEntry : XposedModule() {
             hookHttpUrlConnection()
             hookDynamicLoaders()
             hookActivityLifecycle()
+            hookAimSliders()
         }
 
         tryHookAll(param.classLoader, reportMiss = param.isFirstPackage)
@@ -385,6 +426,9 @@ class ModuleEntry : XposedModule() {
                     if (activity != null) {
                         captureContext(activity)
                         tryHookAll(activity.javaClass.classLoader, reportMiss = false)
+                        if (isHookEnabled(MockRuleStore.HOOK_AIM_SLIDERS)) {
+                            activity.window?.decorView?.let(::applyAimSliderTree)
+                        }
                         if (toastConfig.enabled && toastShown.compareAndSet(false, true)) {
                             val hooksText = hookedLabels.sorted().joinToString(", ").ifEmpty { "none" }
                             val msg = toastConfig.message
@@ -401,6 +445,209 @@ class ModuleEntry : XposedModule() {
                 }
         }.onFailure { err ->
             emitLog(Log.ERROR, "Failed to hook Activity.onResume", err)
+        }
+    }
+
+    private fun hookAimSliders() {
+        runCatching {
+            val inflate = LayoutInflater::class.java.getDeclaredMethod(
+                "inflate",
+                XmlPullParser::class.java,
+                ViewGroup::class.java,
+                Boolean::class.javaPrimitiveType
+            )
+            hook(inflate)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val depth = inflateDepth.get() ?: 0
+                    inflateDepth.set(depth + 1)
+                    val result = try {
+                        chain.proceed() as? View
+                    } finally {
+                        if (depth == 0) inflateDepth.remove() else inflateDepth.set(depth)
+                    }
+                    if (depth == 0 && result != null && isHookEnabled(MockRuleStore.HOOK_AIM_SLIDERS)) {
+                        applyAimSliderTree(result)
+                    }
+                    result
+                }
+        }.onFailure { err ->
+            emitLog(Log.WARN, "LayoutInflater.inflate hook skipped", err)
+        }
+
+        runCatching {
+            val setMax = ProgressBar::class.java.getDeclaredMethod("setMax", Int::class.javaPrimitiveType)
+            hook(setMax)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    if (inSliderGuard.get() == true || !isHookEnabled(MockRuleStore.HOOK_AIM_SLIDERS)) {
+                        return@intercept chain.proceed()
+                    }
+                    val pb = chain.thisObject as? ProgressBar ?: return@intercept chain.proceed()
+                    val spec = resolveSliderSpecBySeekBarId(pb) ?: return@intercept chain.proceed()
+                    val requested = chain.args.getOrNull(0) as? Int ?: return@intercept chain.proceed()
+                    if (requested == spec.newMax) {
+                        return@intercept chain.proceed()
+                    }
+                    withSliderGuard {
+                        pb.max = spec.newMax
+                    }
+                    null
+                }
+        }.onFailure { err ->
+            emitLog(Log.WARN, "ProgressBar.setMax hook skipped", err)
+        }
+
+        val setProgressMethods = listOfNotNull(
+            runCatching {
+                ProgressBar::class.java.getDeclaredMethod("setProgress", Int::class.javaPrimitiveType)
+            }.getOrNull(),
+            runCatching {
+                ProgressBar::class.java.getDeclaredMethod(
+                    "setProgress",
+                    Int::class.javaPrimitiveType,
+                    Boolean::class.javaPrimitiveType
+                )
+            }.getOrNull()
+        )
+        for (method in setProgressMethods) {
+            runCatching {
+                hook(method)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        if (inSliderGuard.get() == true || !isHookEnabled(MockRuleStore.HOOK_AIM_SLIDERS)) {
+                            return@intercept chain.proceed()
+                        }
+                        val pb = chain.thisObject as? ProgressBar ?: return@intercept chain.proceed()
+                        val spec = resolveSliderSpecBySeekBarId(pb) ?: return@intercept chain.proceed()
+                        val requested = chain.args.getOrNull(0) as? Int ?: return@intercept chain.proceed()
+                        if (requested == spec.origDefault && appliedSetProgressOnce.add(pb)) {
+                            withSliderGuard {
+                                if (pb.max != spec.newMax) {
+                                    pb.max = spec.newMax
+                                }
+                                pb.progress = spec.newDefault
+                            }
+                            return@intercept null
+                        }
+                        chain.proceed()
+                    }
+            }.onFailure { err ->
+                emitLog(Log.WARN, "ProgressBar.setProgress hook skipped", err)
+            }
+        }
+    }
+
+    private inline fun withSliderGuard(block: () -> Unit) {
+        inSliderGuard.set(true)
+        try {
+            block()
+        } finally {
+            inSliderGuard.remove()
+        }
+    }
+
+    private fun getSliderResIds(view: View): SliderResIds {
+        val res = view.resources ?: return SliderResIds(0, 0, 0, 0)
+        val resKey = System.identityHashCode(res)
+        sliderIdsByRes[resKey]?.let { return it }
+
+        val candidates = LinkedHashSet<String>().apply {
+            view.context?.packageName?.takeIf { it.isNotBlank() && it != "android" }?.let(::add)
+            if (processLabel.isNotBlank() && processLabel != "unknown") add(processLabel)
+            val id = view.id
+            if (id > 0 && (id ushr 24) >= 0x70) {
+                runCatching { res.getResourcePackageName(id) }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let(::add)
+            }
+        }
+        var computed = SliderResIds(0, 0, 0, 0)
+        for (pkg in candidates) {
+            val probe = SliderResIds(
+                aimRange = res.getIdentifier("aim_range", "id", pkg),
+                valueRange = res.getIdentifier("ValueRange", "id", pkg),
+                aimDistance = res.getIdentifier("aim_distance", "id", pkg),
+                valueDistance = res.getIdentifier("ValueDistance", "id", pkg)
+            )
+            if (probe.hasAny) {
+                computed = probe
+                break
+            }
+        }
+        if (sliderIdsByRes.size < 32 && (computed.hasAny || processLabel != "unknown")) {
+            sliderIdsByRes.putIfAbsent(resKey, computed)
+        }
+        return computed
+    }
+
+    private fun resolveSliderSpecBySeekBarId(view: View): SliderOverrideSpec? {
+        val id = view.id
+        if (id == View.NO_ID) return null
+        val ids = getSliderResIds(view)
+        if (!ids.hasAny) return null
+        return when (id) {
+            ids.aimRange -> SLIDER_SPECS[0]
+            ids.aimDistance -> SLIDER_SPECS[1]
+            else -> null
+        }
+    }
+
+    private fun applyAimSliderTree(root: View) {
+        var lastRes = root.resources ?: return
+        var ids = getSliderResIds(root)
+        if (!ids.hasAny && root !is ViewGroup) return
+
+        val queue = ArrayDeque<View>()
+        queue.add(root)
+        while (queue.isNotEmpty()) {
+            val view = queue.removeFirst()
+            val curRes = view.resources
+            if (curRes != null && curRes !== lastRes) {
+                lastRes = curRes
+                ids = getSliderResIds(view)
+            }
+            val id = view.id
+            if (id != View.NO_ID && ids.hasAny) {
+                when (id) {
+                    ids.aimRange -> (view as? ProgressBar)?.let { applySeekBarOverride(it, SLIDER_SPECS[0]) }
+                    ids.aimDistance -> (view as? ProgressBar)?.let { applySeekBarOverride(it, SLIDER_SPECS[1]) }
+                    ids.valueRange -> (view as? TextView)?.let { applyLabelOverride(it, SLIDER_SPECS[0]) }
+                    ids.valueDistance -> (view as? TextView)?.let { applyLabelOverride(it, SLIDER_SPECS[1]) }
+                }
+            }
+            if (view is ViewGroup && (ids.hasAny || view === root)) {
+                for (i in 0 until view.childCount) {
+                    queue.add(view.getChildAt(i))
+                }
+            }
+        }
+    }
+
+    private fun applySeekBarOverride(pb: ProgressBar, spec: SliderOverrideSpec) {
+        withSliderGuard {
+            if (pb.max != spec.newMax) {
+                pb.max = spec.newMax
+            }
+            if (appliedSliderViews.add(pb)) {
+                pb.progress = spec.newDefault
+            }
+        }
+        hookedLabels.add("aim:sliders")
+        if (loggedSliders.add(spec.seekBarIdName)) {
+            emitLog(
+                Log.INFO,
+                "UI override ${spec.seekBarIdName}: max=${spec.newMax}, default=${spec.newDefault}"
+            )
+        }
+    }
+
+    private fun applyLabelOverride(tv: TextView, spec: SliderOverrideSpec) {
+        if (appliedSliderViews.add(tv)) {
+            val current = tv.text?.toString()?.trim().orEmpty()
+            if (current.isEmpty() || current == spec.origDefault.toString()) {
+                tv.text = spec.newDefault.toString()
+            }
         }
     }
 
