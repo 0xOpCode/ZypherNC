@@ -8,6 +8,7 @@ Learning my first module for Vector / LSPosed using the modern `libxposed` API (
 
 ## Features
 
+- Intercepts `java.net.URL.openConnection()` / `HttpsURLConnection` against custom rules configured in the in-app **Rules** tab and returns custom status codes plus response bodies without sending network traffic.
 - Scans the scoped app's native library directory (and APK `lib/` entries), logs `.so` count and names, and dynamically hooks `isValid` inside loaded ELF libraries via Vector's `native_init` API (`libzypher_native.so`) to return `true`.
 - Hooks `com.gCore.core.NativeCore.verifyPayload`, `com.gLoader.MainActivity.verifyApk/verifyDex/verifyLib(String, String, String)`, and `com.gLoader.MainActivity.manualMode(String)` (writing `native_session.bin` with `"1GOL"` and `0600` permissions), showing a Toast listing hooked targets.
 - Streams hook logs to `ZypherNC` app cache via `LogProvider` (`zyphernc_logs.jsonl`) with an in-app filterable Logs viewer.

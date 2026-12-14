@@ -20,6 +20,8 @@ import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.io.File
 import java.io.FileOutputStream
 import java.lang.reflect.Modifier
+import java.net.Proxy
+import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
@@ -65,6 +67,7 @@ class ModuleEntry : XposedModule() {
     private val scannedPackages = ConcurrentHashMap.newKeySet<String>()
     private val nativeLoaded = AtomicBoolean(false)
     private val coreHooksInstalled = AtomicBoolean(false)
+    private val remotePrefsInit = AtomicBoolean(false)
     private val toastShown = AtomicBoolean(false)
     private val ipcWarned = AtomicBoolean(false)
     private val pendingLogs = ConcurrentLinkedQueue<LogStore.Entry>()
@@ -75,6 +78,9 @@ class ModuleEntry : XposedModule() {
 
     @Volatile
     private var appContext: Context? = null
+
+    @Volatile
+    private var mockRules: List<MockRuleStore.Rule> = emptyList()
 
     private external fun nativeIsReady(): Boolean
 
@@ -104,10 +110,12 @@ class ModuleEntry : XposedModule() {
         }
         emitLog(Log.INFO, "Package ready: ${param.packageName} (first=${param.isFirstPackage})")
         ensureNativeEngineLoaded()
+        initRemoteRuleSync()
         inspectTargetNativeLibs(param.packageName, param.applicationInfo)
 
         if (coreHooksInstalled.compareAndSet(false, true)) {
             hookContextAttach()
+            hookHttpUrlConnection()
             hookDynamicLoaders()
             hookActivityLifecycle()
         }
@@ -196,6 +204,53 @@ class ModuleEntry : XposedModule() {
             }
         }
         return names.sorted()
+    }
+
+    private fun initRemoteRuleSync() {
+        if (!remotePrefsInit.compareAndSet(false, true)) return
+        runCatching {
+            val prefs = getRemotePreferences(MockRuleStore.REMOTE_PREFS_GROUP)
+            mockRules = MockRuleStore.decode(prefs.getString(MockRuleStore.KEY_RULES_JSON, null))
+            emitLog(Log.INFO, "Loaded ${mockRules.size} HTTP mock rules")
+            prefs.registerOnSharedPreferenceChangeListener { shared, key ->
+                if (key == MockRuleStore.KEY_RULES_JSON) {
+                    mockRules = MockRuleStore.decode(shared.getString(MockRuleStore.KEY_RULES_JSON, null))
+                    emitLog(Log.INFO, "Reloaded ${mockRules.size} HTTP mock rules")
+                }
+            }
+        }.onFailure { err ->
+            emitLog(Log.WARN, "Remote HTTP rules unavailable", err)
+        }
+    }
+
+    private fun hookHttpUrlConnection() {
+        val methods = listOfNotNull(
+            runCatching { URL::class.java.getDeclaredMethod("openConnection") }.getOrNull(),
+            runCatching { URL::class.java.getDeclaredMethod("openConnection", Proxy::class.java) }.getOrNull()
+        )
+        for (m in methods) {
+            runCatching {
+                hook(m)
+                    .setExceptionMode(ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val url = chain.thisObject as? URL ?: return@intercept chain.proceed()
+                        val proto = url.protocol
+                        if (proto != "http" && proto != "https") {
+                            return@intercept chain.proceed()
+                        }
+                        val rule = MockRuleStore.findMatch(mockRules, url.toString())
+                            ?: return@intercept chain.proceed()
+                        MockHttpsURLConnection(url, rule) { method, targetUrl, reqBytes ->
+                            emitLog(
+                                Log.INFO,
+                                "MOCK $method $targetUrl -> HTTP ${rule.statusCode} (req=${reqBytes}B, resp=${rule.responseBody.length}c)"
+                            )
+                        }
+                    }
+            }.onFailure { err ->
+                emitLog(Log.WARN, "URL.openConnection hook skipped", err)
+            }
+        }
     }
 
     private fun hookContextAttach() {
