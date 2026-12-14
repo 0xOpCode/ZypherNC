@@ -5,14 +5,30 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import java.io.FileNotFoundException
 
 class LogProvider : ContentProvider() {
     companion object {
         const val METHOD_APPEND_BATCH = "append_batch"
         const val KEY_ENTRIES_JSON = "entries_json"
+        const val PATH_CUSTOM_LIB = "custom_lib"
     }
 
     override fun onCreate(): Boolean = true
+
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+        val ctx = context ?: return null
+        if (mode != "r") throw SecurityException("Read-only provider")
+        val segments = uri.pathSegments
+        if (segments.size != 2 || segments[0] != PATH_CUSTOM_LIB) {
+            throw FileNotFoundException("Unknown URI path")
+        }
+        val file = CustomLibStore.resolveStoredFile(ctx, segments[1])
+            ?.takeIf { it.isFile && it.canRead() }
+            ?: throw FileNotFoundException("Library missing")
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         val ctx = context ?: return null

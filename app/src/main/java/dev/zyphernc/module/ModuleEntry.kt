@@ -123,6 +123,10 @@ class ModuleEntry : XposedModule() {
     @Volatile
     private var hookToggles: Map<String, Boolean> = emptyMap()
 
+    @Volatile
+    private var customLibs: List<CustomLibStore.CustomLib> = emptyList()
+
+    private val loadedCustomLibIds = ConcurrentHashMap.newKeySet<String>()
     private val bypassMock = ThreadLocal<Boolean>()
     private val inSliderGuard = ThreadLocal<Boolean>()
     private val inflateDepth = ThreadLocal<Int>()
@@ -138,6 +142,13 @@ class ModuleEntry : XposedModule() {
     private external fun nativeSetEnabled(enabled: Boolean)
 
     private external fun nativeConfigure(nativeLibDir: String, libNamesCsv: String)
+
+    private external fun nativeLoadCustomLib(
+        key: String,
+        srcFd: Int,
+        diskPath: String,
+        cacheDir: String
+    ): String
 
     private fun isHookEnabled(key: String): Boolean = hookToggles[key] ?: true
 
@@ -279,6 +290,7 @@ class ModuleEntry : XposedModule() {
             logConfig = MockRuleStore.decodeLogConfig(prefs.getString(MockRuleStore.KEY_LOG_CONFIG_JSON, null))
             toastConfig = MockRuleStore.decodeToastConfig(prefs.getString(MockRuleStore.KEY_TOAST_CONFIG_JSON, null))
             hookToggles = MockRuleStore.decodeHookToggles(prefs.getString(MockRuleStore.KEY_HOOK_TOGGLES_JSON, null))
+            customLibs = CustomLibStore.decode(prefs.getString(CustomLibStore.KEY_CUSTOM_LIBS_JSON, null))
             if (nativeIsReady()) {
                 nativeSetEnabled(isHookEnabled(MockRuleStore.HOOK_NATIVE_IS_VALID))
             }
@@ -299,6 +311,13 @@ class ModuleEntry : XposedModule() {
                         hookToggles = MockRuleStore.decodeHookToggles(shared.getString(MockRuleStore.KEY_HOOK_TOGGLES_JSON, null))
                         if (nativeIsReady()) {
                             nativeSetEnabled(isHookEnabled(MockRuleStore.HOOK_NATIVE_IS_VALID))
+                        }
+                    }
+                    CustomLibStore.KEY_CUSTOM_LIBS_JSON -> {
+                        customLibs = CustomLibStore.decode(shared.getString(CustomLibStore.KEY_CUSTOM_LIBS_JSON, null))
+                        val ctx = appContext
+                        if (ctx != null) {
+                            Handler(Looper.getMainLooper()).post { loadEnabledCustomLibs(ctx) }
                         }
                     }
                 }
@@ -653,8 +672,46 @@ class ModuleEntry : XposedModule() {
 
     private fun captureContext(context: Context) {
         if (appContext != null) return
-        appContext = context.applicationContext ?: context
+        val resolved = context.applicationContext ?: context
+        appContext = resolved
         flushLogsAsync()
+        loadEnabledCustomLibs(resolved)
+    }
+
+    private fun loadEnabledCustomLibs(ctx: Context) {
+        val libs = customLibs
+        if (libs.isEmpty()) return
+        if (!nativeLoaded.get()) return
+        val cachePath = runCatching { (ctx.codeCacheDir ?: ctx.cacheDir)?.absolutePath.orEmpty() }
+            .getOrDefault("")
+        for (lib in libs) {
+            if (!lib.enabled) continue
+            if (!loadedCustomLibIds.add(lib.id)) continue
+            val status = runCatching {
+                when (lib.sourceType) {
+                    CustomLibStore.SourceType.IMPORTED -> {
+                        val uri = Uri.parse(
+                            "content://dev.zyphernc.module.logs/${LogProvider.PATH_CUSTOM_LIB}/${lib.id}"
+                        )
+                        ctx.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                            nativeLoadCustomLib(lib.id, pfd.fd, "", cachePath)
+                        } ?: "err:open_fd_null"
+                    }
+                    CustomLibStore.SourceType.PATH -> {
+                        nativeLoadCustomLib(lib.id, -1, lib.diskPath, cachePath)
+                    }
+                }
+            }.getOrElse { err -> "err:${err.javaClass.simpleName}" }
+
+            when {
+                status.startsWith("ok:") -> {
+                    emitLog(Log.INFO, "Custom lib ${lib.name} loaded ($status)", category = LogStore.CAT_LIBS)
+                }
+                !status.startsWith("skip:") -> {
+                    emitLog(Log.WARN, "Custom lib ${lib.name} failed ($status)", category = LogStore.CAT_LIBS)
+                }
+            }
+        }
     }
 
     private fun tryHookAll(classLoader: ClassLoader?, reportMiss: Boolean) {

@@ -5,6 +5,7 @@ import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Outline
@@ -76,12 +77,18 @@ class MainActivity : Activity(), App.ServiceStateListener {
         val rippleDark = Color.parseColor("#26121024")
     }
 
-    private enum class Tab { OVERVIEW, RULES, LOGS }
+    private enum class Tab { OVERVIEW, LIBS, RULES, LOGS }
+
+    companion object {
+        private const val REQ_PICK_CUSTOM_LIB = 4091
+    }
 
     private lateinit var overviewTabBtn: TextView
+    private lateinit var libsTabBtn: TextView
     private lateinit var rulesTabBtn: TextView
     private lateinit var logsTabBtn: TextView
     private lateinit var overviewContainer: LinearLayout
+    private lateinit var libsContainer: LinearLayout
     private lateinit var rulesContainer: LinearLayout
     private lateinit var logsContainer: LinearLayout
 
@@ -121,6 +128,12 @@ class MainActivity : Activity(), App.ServiceStateListener {
     private val matchModeViews = LinkedHashMap<MockRuleStore.MatchMode, TextView>()
     private val methodFilterViews = LinkedHashMap<String, TextView>()
 
+    private lateinit var libSyncHintView: TextView
+    private lateinit var libPathInput: EditText
+    private lateinit var libAliasInput: EditText
+    private lateinit var libsListHeading: TextView
+    private lateinit var libsListContainer: LinearLayout
+
     private lateinit var logsListContainer: LinearLayout
     private lateinit var logsCountSummary: TextView
     private lateinit var loggingToggleChip: TextView
@@ -144,6 +157,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
     private var cachedLogs: List<LogStore.Entry> = emptyList()
     private var currentRules: List<MockRuleStore.Rule> = emptyList()
+    private var currentCustomLibs: List<CustomLibStore.CustomLib> = emptyList()
     private var editingRuleId: String? = null
     private var boundService: XposedService? = null
 
@@ -187,6 +201,10 @@ class MainActivity : Activity(), App.ServiceStateListener {
             addView(buildUpdaterCard(), marginTop(14))
         }
 
+        libsContainer = buildLibsTab().apply {
+            visibility = View.GONE
+        }
+
         rulesContainer = buildRulesTab().apply {
             visibility = View.GONE
         }
@@ -199,6 +217,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(14), dp(18), dp(28))
             addView(overviewContainer)
+            addView(libsContainer)
             addView(rulesContainer)
             addView(logsContainer)
         }
@@ -230,6 +249,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
         updateTabVisuals()
         refreshHookToggles()
         refreshToastConfig()
+        refreshCustomLibs()
         refreshRules()
         refreshLogConfig()
         refreshLogs()
@@ -305,6 +325,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
     private fun buildTabBar(): LinearLayout {
         overviewTabBtn = tabButton("Overview") { switchTab(Tab.OVERVIEW) }
+        libsTabBtn = tabButton("Libs (0)") { switchTab(Tab.LIBS) }
         rulesTabBtn = tabButton("Rules (0)") { switchTab(Tab.RULES) }
         logsTabBtn = tabButton("Logs (0)") { switchTab(Tab.LOGS) }
 
@@ -319,6 +340,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
                 setMargins(dp(18), dp(14), dp(18), 0)
             }
             addView(overviewTabBtn)
+            addView(libsTabBtn)
             addView(rulesTabBtn)
             addView(logsTabBtn)
         }
@@ -326,10 +348,11 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
     private fun tabButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
-        textSize = 12.5f
+        textSize = 11.5f
+        maxLines = 1
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
-        setPadding(dp(8), dp(10), dp(8), dp(10))
+        setPadding(dp(4), dp(10), dp(4), dp(10))
         layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         setOnClickListener { onClick() }
     }
@@ -342,6 +365,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
             refreshHookToggles()
             refreshToastConfig()
         }
+        if (tab == Tab.LIBS) refreshCustomLibs()
         if (tab == Tab.RULES) refreshRules()
         if (tab == Tab.LOGS) {
             refreshLogConfig()
@@ -351,11 +375,13 @@ class MainActivity : Activity(), App.ServiceStateListener {
 
     private fun updateTabVisuals() {
         overviewContainer.visibility = if (activeTab == Tab.OVERVIEW) View.VISIBLE else View.GONE
+        libsContainer.visibility = if (activeTab == Tab.LIBS) View.VISIBLE else View.GONE
         rulesContainer.visibility = if (activeTab == Tab.RULES) View.VISIBLE else View.GONE
         logsContainer.visibility = if (activeTab == Tab.LOGS) View.VISIBLE else View.GONE
 
         val pairs = listOf(
             Tab.OVERVIEW to overviewTabBtn,
+            Tab.LIBS to libsTabBtn,
             Tab.RULES to rulesTabBtn,
             Tab.LOGS to logsTabBtn
         )
@@ -1377,6 +1403,261 @@ class MainActivity : Activity(), App.ServiceStateListener {
         if (enabled) setOnClickListener { onClick() }
     }
 
+    private fun buildLibsTab(): LinearLayout {
+        val addHeading = sectionHeading("Custom Library Store")
+
+        libSyncHintView = TextView(this).apply {
+            text = "Only user-added external .so libraries appear here. Enabled entries stream over memfd without touching the target app disk."
+            textSize = 12.5f
+            setTextColor(Palette.textSecondary)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, 0, 0, dp(12))
+        }
+
+        val pickSoBtn = styledButton(
+            label = "Import .so File (Stealth Vault)",
+            fillColor = Palette.gold,
+            strokeColor = Palette.gold,
+            textColor = Palette.inkDark,
+            rippleColor = Palette.rippleDark,
+            iconRes = 0
+        ).apply {
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                startActivityForResult(intent, REQ_PICK_CUSTOM_LIB)
+            }
+        }
+
+        val pathLabel = TextView(this).apply {
+            text = "Or add an external disk path:"
+            textSize = 12f
+            setTextColor(Palette.textSecondary)
+            setPadding(0, dp(14), 0, dp(6))
+        }
+
+        libPathInput = styledEditText(
+            hint = "/data/local/tmp/libcustom.so",
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+            singleLine = true
+        )
+
+        libAliasInput = styledEditText(
+            hint = "Display name (optional)",
+            inputType = InputType.TYPE_CLASS_TEXT,
+            singleLine = true
+        )
+
+        val addPathBtn = styledButton(
+            label = "Add Disk Path",
+            fillColor = Palette.bgSecondary,
+            strokeColor = Palette.borderSoft,
+            textColor = Palette.textPrimary,
+            rippleColor = Palette.rippleLight,
+            iconRes = 0
+        ).apply {
+            setOnClickListener {
+                runCatching {
+                    val entry = CustomLibStore.createPathEntry(
+                        rawPath = libPathInput.text.toString(),
+                        customAlias = libAliasInput.text.toString()
+                    )
+                    val updated = listOf(entry) + currentCustomLibs
+                    val synced = CustomLibStore.save(this@MainActivity, boundService, updated)
+                    libPathInput.setText("")
+                    libAliasInput.setText("")
+                    refreshCustomLibs()
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (synced) "Added ${entry.name}" else "Saved locally; bind Vector to sync",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(this@MainActivity, err.message ?: "Invalid path", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        val addCard = cardContainer().apply {
+            addView(addHeading)
+            addView(libSyncHintView)
+            addView(pickSoBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(pathLabel)
+            addView(libPathInput, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            })
+            addView(libAliasInput, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(10)
+            })
+            addView(addPathBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+
+        libsListHeading = sectionHeading("User Libraries (0)")
+        libsListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        val listCard = cardContainer().apply {
+            addView(libsListHeading)
+            addView(libsListContainer)
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(addCard)
+            addView(listCard, marginTop(14))
+        }
+    }
+
+    private fun refreshCustomLibs() {
+        currentCustomLibs = CustomLibStore.load(this, boundService)
+        libsTabBtn.text = "Libs (${currentCustomLibs.size})"
+        libsListHeading.text = "User Libraries (${currentCustomLibs.size})"
+        libSyncHintView.text = if (boundService != null) {
+            "Only user-added external .so libraries appear here. Enabled entries stream via memfd without touching the target app disk."
+        } else {
+            "Vector service not bound: enable ZypherNC in Vector Manager so changes sync into scoped apps."
+        }
+
+        libsListContainer.removeAllViews()
+        if (currentCustomLibs.isEmpty()) {
+            libsListContainer.addView(TextView(this).apply {
+                text = "No custom libraries added yet. Import an ELF .so or add an external disk path."
+                textSize = 13f
+                setTextColor(Palette.textSecondary)
+                setPadding(0, dp(4), 0, dp(4))
+            })
+            return
+        }
+
+        for ((index, lib) in currentCustomLibs.withIndex()) {
+            if (index > 0) libsListContainer.addView(rowDivider())
+            libsListContainer.addView(buildCustomLibRow(lib))
+        }
+    }
+
+    private fun buildCustomLibRow(lib: CustomLibStore.CustomLib): LinearLayout {
+        val sourceChip = TextView(this).apply {
+            text = if (lib.sourceType == CustomLibStore.SourceType.IMPORTED) "MEMFD VAULT" else "DISK PATH"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(if (lib.sourceType == CustomLibStore.SourceType.IMPORTED) Palette.gold else Palette.textPrimary)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = pillDrawable(Palette.bgSecondary, Palette.borderSoft, 8)
+        }
+
+        val metaText = buildString {
+            append(lib.elfClass)
+            if (lib.sizeBytes > 0L) {
+                val kb = maxOf(1L, lib.sizeBytes / 1024L)
+                append(" - ").append(kb).append(" KB")
+            }
+        }
+        val metaChip = TextView(this).apply {
+            text = metaText
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.textSecondary)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = pillDrawable(Palette.bgHeader, Palette.borderPlum, 8)
+        }
+
+        val toggleChip = TextView(this).apply {
+            text = if (lib.enabled) "ON" else "OFF"
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            if (lib.enabled) {
+                setTextColor(Palette.emeraldText)
+                background = pillDrawable(Palette.emeraldBg, Palette.emeraldBorder, 999)
+            } else {
+                setTextColor(Palette.crimsonText)
+                background = pillDrawable(Palette.crimsonBg, Palette.crimsonBorder, 999)
+            }
+            setOnClickListener {
+                val updated = currentCustomLibs.map { item ->
+                    if (item.id == lib.id) item.copy(enabled = !item.enabled) else item
+                }
+                CustomLibStore.save(this@MainActivity, boundService, updated)
+                refreshCustomLibs()
+            }
+        }
+
+        val delBtn = smallRuleAction("Del", Palette.crimsonText, true) {
+            CustomLibStore.deleteStoredFile(this@MainActivity, lib)
+            val updated = currentCustomLibs.filterNot { it.id == lib.id }
+            CustomLibStore.save(this@MainActivity, boundService, updated)
+            refreshCustomLibs()
+        }
+
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(sourceChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            })
+            addView(metaChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+            addView(toggleChip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dp(6)
+            })
+            addView(delBtn)
+        }
+
+        val nameView = TextView(this).apply {
+            text = lib.name
+            textSize = 13.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.textPrimary)
+            setPadding(0, dp(8), 0, dp(2))
+        }
+
+        val detailView = TextView(this).apply {
+            text = if (lib.sourceType == CustomLibStore.SourceType.IMPORTED) {
+                "Stealth load via memfd (/proc/self/fd -> unlinked cache fallback)"
+            } else {
+                lib.diskPath
+            }
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Palette.textSecondary)
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(12), 0, dp(12))
+            addView(topRow)
+            addView(nameView)
+            addView(detailView)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK_CUSTOM_LIB || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        ioExecutor.execute {
+            val result = runCatching { CustomLibStore.importFromUri(this, uri) }
+            runOnUiThread {
+                result.onSuccess { entry ->
+                    val updated = listOf(entry) + currentCustomLibs
+                    val synced = CustomLibStore.save(this, boundService, updated)
+                    refreshCustomLibs()
+                    Toast.makeText(
+                        this,
+                        if (synced) "Imported ${entry.name}" else "Imported locally; bind Vector to sync",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(this, err.message ?: "Import failed", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
     private fun buildLogsTab(): LinearLayout {
         logsCountSummary = TextView(this).apply {
             text = "Cached Logs"
@@ -2051,6 +2332,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
         super.onResume()
         refreshHookToggles()
         refreshToastConfig()
+        refreshCustomLibs()
         refreshRules()
         refreshLogConfig()
         refreshLogs()
@@ -2097,6 +2379,7 @@ class MainActivity : Activity(), App.ServiceStateListener {
             }
             refreshHookToggles()
             refreshToastConfig()
+            refreshCustomLibs()
             refreshRules()
             refreshLogConfig()
         }

@@ -38,6 +38,7 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
         MockRuleStore.load(this, service)
         MockRuleStore.loadToastConfig(this, service)
         MockRuleStore.loadHookToggles(this, service)
+        CustomLibStore.load(this, service)
         val logCfg = MockRuleStore.loadLogConfig(this, service)
         if (logCfg.allows(LogStore.CAT_SERVICE)) {
             LogStore.appendBatch(
