@@ -35,6 +35,7 @@ class App : Application(), XposedServiceHelper.OnServiceListener {
 
     override fun onServiceBind(service: XposedService) {
         Companion.service = service
+        MockRuleStore.load(this, service)
         LogStore.appendBatch(
             this,
             listOf(
