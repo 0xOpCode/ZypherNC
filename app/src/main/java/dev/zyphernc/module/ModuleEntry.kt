@@ -74,7 +74,7 @@ class ModuleEntry : XposedModule() {
         private val SESSION_MAGIC = byteArrayOf(0x31, 0x47, 0x4F, 0x4C)
         private val LOGS_URI: Uri = Uri.parse("content://dev.zyphernc.module.logs")
         private val SLIDER_SPECS = listOf(
-            SliderOverrideSpec("aim_range", "ValueRange", 120, 100, 300, 150),
+            SliderOverrideSpec("aim_range", "ValueRange", 120, 100, 1200, 150),
             SliderOverrideSpec("aim_distance", "ValueDistance", 150, 120, 500, 200)
         )
         private val SPECS = listOf(
