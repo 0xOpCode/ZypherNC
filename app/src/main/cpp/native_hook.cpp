@@ -1,6 +1,7 @@
 #include "obf.hpp"
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,22 @@ constexpr int kLogWarn = 5;
 constexpr int kLogError = 6;
 constexpr int kMaxSlots = 16;
 
+constexpr uintptr_t kOffDataX = 0x28ed10;
+constexpr uintptr_t kOffDataS = 0x28ed08;
+constexpr uintptr_t kCallSiteMin = 0xbc4a0;
+constexpr uintptr_t kCallSiteMax = 0xbc4d0;
+constexpr float kGravity = 9.81f;
+constexpr float kDragCoeff = 0.0025f;
+
+struct Vec3 {
+    float x;
+    float y;
+    float z;
+};
+
+using ReadVec3Fn = Vec3 (*)(uintptr_t);
+using ToRotatorFn = Vec3 (*)(Vec3);
+
 struct HookSlot {
     void *orig = nullptr;
     std::string label;
@@ -81,6 +98,14 @@ std::unordered_set<std::string> gLoadedCustomKeys;
 HookSlot gSlots[kMaxSlots];
 int gNextSlot = 0;
 std::atomic<bool> gNativeHookEnabled{true};
+std::atomic<uintptr_t> gLibBase{0};
+
+ReadVec3Fn gOrigReadVec3 = nullptr;
+ToRotatorFn gOrigToRotator = nullptr;
+
+thread_local bool tl_flag = false;
+thread_local float tl_bufA[3] = {0.0f, 0.0f, 0.0f};
+thread_local float tl_bufB[3] = {0.0f, 0.0f, 0.0f};
 
 DlopenFn gDlopen = nullptr;
 DlerrorFn gDlerror = nullptr;
@@ -326,6 +351,77 @@ constexpr SlotFn kSlotFns[kMaxSlots] = {
     replaceIsValidSlot<12>, replaceIsValidSlot<13>, replaceIsValidSlot<14>, replaceIsValidSlot<15>,
 };
 
+Vec3 hookReadVec3(uintptr_t arg) {
+    if (!gOrigReadVec3) return Vec3{};
+    Vec3 ret = gOrigReadVec3(arg);
+    uintptr_t base = gLibBase.load(std::memory_order_relaxed);
+    if (base == 0) return ret;
+
+    uintptr_t ra = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    uintptr_t off = ra - base;
+    if (off < kCallSiteMin || off > kCallSiteMax) {
+        return ret;
+    }
+
+    const auto *dataX = reinterpret_cast<const float *>(base + kOffDataX);
+    tl_bufA[0] = dataX[0];
+    tl_bufA[1] = dataX[1];
+    tl_bufA[2] = dataX[2];
+    tl_bufB[0] = ret.x;
+    tl_bufB[1] = ret.y;
+    tl_bufB[2] = ret.z;
+    tl_flag = true;
+    return ret;
+}
+
+Vec3 hookToRotator(Vec3 v) {
+    if (!tl_flag || !gOrigToRotator) {
+        return gOrigToRotator ? gOrigToRotator(v) : v;
+    }
+    tl_flag = false;
+
+    uintptr_t base = gLibBase.load(std::memory_order_relaxed);
+    if (base == 0) {
+        return gOrigToRotator(v);
+    }
+
+    float S = *reinterpret_cast<const float *>(base + kOffDataS);
+    if (S <= 0.0f) {
+        return gOrigToRotator(v);
+    }
+
+    float A[3] = {tl_bufA[0], tl_bufA[1], tl_bufA[2]};
+    float B[3] = {tl_bufB[0], tl_bufB[1], tl_bufB[2]};
+
+    float t = std::sqrtf(B[0] * B[0] + B[1] * B[1] + B[2] * B[2]) / S;
+    for (int i = 0; i < 3; ++i) {
+        float speed = S * std::expf(-kDragCoeff * t);
+        if (speed <= 0.0f) break;
+        float dx = B[0] * t;
+        float dy = B[1] * t;
+        float dz = B[2] * t + 0.5f * kGravity * t * t;
+        float dist = std::sqrtf(dx * dx + dy * dy + dz * dz);
+        t = dist / speed;
+    }
+
+    float P[3];
+    P[0] = A[0] + B[0] * t;
+    P[1] = A[1] + B[1] * t;
+    P[2] = A[2] + B[2] * t + 0.5f * kGravity * t * t;
+
+    // TODO: replace with camera position when available
+    constexpr float camX = 0.0f;
+    constexpr float camY = 0.0f;
+    constexpr float camZ = 0.0f;
+
+    Vec3 dir{
+        P[0] - camX,
+        P[1] - camY,
+        P[2] - camZ
+    };
+    return gOrigToRotator(dir);
+}
+
 bool isSystemOrSelfLib(const char *path) {
     if (!path || !*path) return true;
     if (std::strstr(path, Z_STR("libzypher_native.so").c_str()) != nullptr) return true;
@@ -391,6 +487,48 @@ void installHookAt(void *addr, const std::string &libBase, const char *symName) 
     }
 }
 
+void installDirectHook(void *addr, void *replace, void **origOut, const std::string &libBase, const char *symName) {
+    if (!addr || !gHookFunc) return;
+    auto raw = reinterpret_cast<uintptr_t>(addr);
+    {
+        std::lock_guard<std::mutex> lock(gHookMutex);
+        if (!gHookedAddrs.insert(raw).second) return;
+    }
+    int rc = gHookFunc(addr, replace, origOut);
+    if (rc == 0) {
+        enqueueLog(kLogInfo, std::string(Z_STR("Hooked native ").c_str()) + libBase + "#" + symName);
+    } else {
+        enqueueLog(kLogError, std::string(Z_STR("Failed native hook ").c_str()) + libBase + "#" + symName + " rc=" + std::to_string(rc));
+    }
+}
+
+void maybeInstallTargetSymbol(void *addr, const std::string &libBase, const char *name) {
+    if (!name || !*name) return;
+    if (isTargetSymbolName(name)) {
+        installHookAt(addr, libBase, name);
+        return;
+    }
+    if (std::strcmp(name, Z_STR("_Z4ReadI7Vector3ET_m").c_str()) == 0) {
+        installDirectHook(
+            addr,
+            reinterpret_cast<void *>(hookReadVec3),
+            reinterpret_cast<void **>(&gOrigReadVec3),
+            libBase,
+            name
+        );
+        return;
+    }
+    if (std::strcmp(name, Z_STR("_Z9ToRotator7Vector3").c_str()) == 0) {
+        installDirectHook(
+            addr,
+            reinterpret_cast<void *>(hookToRotator),
+            reinterpret_cast<void **>(&gOrigToRotator),
+            libBase,
+            name
+        );
+    }
+}
+
 void scanLoadedElfDynamic(const struct dl_phdr_info *info, const std::string &libBase) {
     ElfDynTables tbl = parseElfDynamicTables(info);
     if (!tbl.valid) return;
@@ -401,10 +539,8 @@ void scanLoadedElfDynamic(const struct dl_phdr_info *info, const std::string &li
         if (Z_ST_TYPE(sym->st_info) != STT_FUNC) continue;
         if (tbl.strsz > 0 && sym->st_name >= tbl.strsz) continue;
         const char *name = tbl.strtab + sym->st_name;
-        if (isTargetSymbolName(name)) {
-            void *addr = reinterpret_cast<void *>(info->dlpi_addr + sym->st_value);
-            installHookAt(addr, libBase, name);
-        }
+        void *addr = reinterpret_cast<void *>(info->dlpi_addr + sym->st_value);
+        maybeInstallTargetSymbol(addr, libBase, name);
     }
 }
 
@@ -447,10 +583,8 @@ void scanElfOnDiskSymtab(const char *path, ElfW(Addr) loadBias, const std::strin
                 if (Z_ST_TYPE(sym->st_info) != STT_FUNC) continue;
                 if (sym->st_name >= strSh.sh_size) continue;
                 const char *name = strtab + sym->st_name;
-                if (isTargetSymbolName(name)) {
-                    void *addr = reinterpret_cast<void *>(loadBias + sym->st_value);
-                    installHookAt(addr, libBase, name);
-                }
+                void *addr = reinterpret_cast<void *>(loadBias + sym->st_value);
+                maybeInstallTargetSymbol(addr, libBase, name);
             }
         }
     }
@@ -473,6 +607,13 @@ int phdrScanCallback(struct dl_phdr_info *info, size_t, void *data) {
         std::lock_guard<std::mutex> lock(gHookMutex);
         if (!gScannedLibs.insert(info->dlpi_name).second) return 0;
     }
+
+    uintptr_t expectedBase = 0;
+    gLibBase.compare_exchange_strong(
+        expectedBase,
+        static_cast<uintptr_t>(info->dlpi_addr),
+        std::memory_order_acq_rel
+    );
 
     std::string libBase = baseFileName(info->dlpi_name);
     enqueueLog(kLogInfo, std::string(Z_STR("Scanning ELF: ").c_str()) + libBase);
