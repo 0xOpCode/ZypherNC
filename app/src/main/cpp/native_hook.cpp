@@ -439,7 +439,7 @@ Vec3 hookToRotator(Vec3 v) {
     Vec3 dir{
         (A[0] + B[0] * t) - camX,
         (A[1] + B[1] * t) - camY,
-        (A[2] + B[2] * t + 0.5f * kGravity * t * t) - camZ
+        v.z
     };
     return gOrigToRotator(dir);
 }
