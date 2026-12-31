@@ -73,7 +73,6 @@ struct Vec3 {
 using ReadVec3Fn = Vec3 (*)(uintptr_t);
 using ToRotatorFn = Vec3 (*)(Vec3);
 using DrawEspFromSharedBufferFn = void *(*)(void *, float, float);
-using CheckLosFn = uint64_t (*)(uintptr_t, uintptr_t, Vec3);
 using UsleepFn = int (*)(useconds_t);
 
 struct HookSlot {
@@ -119,7 +118,6 @@ std::atomic<uintptr_t> gLibBase{0};
 ReadVec3Fn gOrigReadVec3 = nullptr;
 ToRotatorFn gOrigToRotator = nullptr;
 DrawEspFromSharedBufferFn gOrigDrawEsp = nullptr;
-CheckLosFn gOrigCheckLos = nullptr;
 UsleepFn gOrigUsleep = nullptr;
 
 thread_local bool tl_flag = false;
@@ -457,16 +455,6 @@ void *hookDrawEspFromSharedBuffer(void *esp, float w, float h) {
     return ret;
 }
 
-uint64_t hookCheckLineOfSight(uintptr_t ctrl, uintptr_t actor, Vec3 pos) {
-    if (!gOrigCheckLos) return 0;
-    if (gOrigCheckLos(ctrl, actor, pos) & 1ULL) return 1;
-    Vec3 chest{pos.x, pos.y, pos.z - 35.0f};
-    if (gOrigCheckLos(ctrl, actor, chest) & 1ULL) return 1;
-    Vec3 pelvis{pos.x, pos.y, pos.z - 75.0f};
-    if (gOrigCheckLos(ctrl, actor, pelvis) & 1ULL) return 1;
-    return 0;
-}
-
 int hookUsleep(useconds_t usec) {
     if (usec == kLoaderSleepUs) {
         uintptr_t base = gLibBase.load(std::memory_order_relaxed);
@@ -594,16 +582,6 @@ void maybeInstallTargetSymbol(void *addr, const std::string &libBase, const char
             libBase,
             name
         );
-        return;
-    }
-    if (std::strcmp(name, Z_STR("_Z16checkLineOfSightmm7Vector3").c_str()) == 0) {
-        installDirectHook(
-            addr,
-            reinterpret_cast<void *>(hookCheckLineOfSight),
-            reinterpret_cast<void **>(&gOrigCheckLos),
-            libBase,
-            name
-        );
     }
 }
 
@@ -690,8 +668,7 @@ int phdrScanCallback(struct dl_phdr_info *info, size_t, void *data) {
     enqueueLog(kLogInfo, std::string(Z_STR("Scanning ELF: ").c_str()) + libBase);
     scanLoadedElfDynamic(info, libBase);
     scanElfOnDiskSymtab(info->dlpi_name, info->dlpi_addr, libBase);
-    if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr ||
-        gOrigDrawEsp != nullptr || gOrigCheckLos != nullptr) {
+    if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr || gOrigDrawEsp != nullptr) {
         uintptr_t expectedBase = 0;
         if (gLibBase.compare_exchange_strong(
                 expectedBase,
