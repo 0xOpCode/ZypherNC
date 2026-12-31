@@ -150,7 +150,7 @@ class ModuleEntry : XposedModule() {
         cacheDir: String
     ): String
 
-    private external fun nativeIsNextLineVisible(): Boolean
+    private external fun nativeGetNextLineState(): Int
 
     private fun isHookEnabled(key: String): Boolean = hookToggles[key] ?: true
 
@@ -742,17 +742,26 @@ class ModuleEntry : XposedModule() {
                         (args[3] as? Int) == 0 &&
                         (args[4] as? Int) == 0
                     ) {
-                        val visible = nativeLoaded.get() && nativeIsReady() && nativeIsNextLineVisible()
+                        val state = if (nativeLoaded.get() && nativeIsReady()) nativeGetNextLineState() else 0
                         val updated = args.toTypedArray()
-                        if (visible) {
-                            updated[2] = 0
-                            updated[3] = 255
-                            updated[4] = 0
-                        } else {
-                            updated[2] = 255
-                            updated[3] = 0
-                            updated[4] = 0
+                        when (state) {
+                            1 -> {
+                                updated[2] = 0
+                                updated[3] = 255
+                                updated[4] = 0
+                            }
+                            2 -> {
+                                updated[2] = 0
+                                updated[3] = 0
+                                updated[4] = 0
+                            }
+                            else -> {
+                                updated[2] = 255
+                                updated[3] = 0
+                                updated[4] = 0
+                            }
                         }
+                        (updated[5] as? Float)?.let { updated[5] = it + 1.0f }
                         return@intercept chain.proceed(updated)
                     }
                     chain.proceed()

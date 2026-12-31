@@ -889,23 +889,24 @@ jstring JNICALL jniNativeLoadCustomLib(
     return env->NewStringUTF(status.c_str());
 }
 
-jboolean JNICALL jniNativeIsNextLineVisible(JNIEnv *, jobject) {
-    if (!tl_inDrawEsp) return JNI_FALSE;
+jint JNICALL jniNativeGetNextLineState(JNIEnv *, jobject) {
+    if (!tl_inDrawEsp) return 0;
     uintptr_t base = gLibBase.load(std::memory_order_relaxed);
-    if (base == 0) return JNI_FALSE;
+    if (base == 0) return 0;
     const auto *buf = *reinterpret_cast<const uint8_t * const *>(base + kOffSharedMmapPtr);
     if (!buf || reinterpret_cast<uintptr_t>(buf) == static_cast<uintptr_t>(-1)) {
-        return JNI_FALSE;
+        return 0;
     }
     while (tl_drawSlotIdx < kSharedMaxPlayers) {
         const uint8_t *slot = buf + kSharedPlayerStart +
                               static_cast<size_t>(tl_drawSlotIdx) * kSharedPlayerStride;
         ++tl_drawSlotIdx;
         if (slot[0] != 0) {
-            return slot[2] != 0 ? JNI_TRUE : JNI_FALSE;
+            if (slot[1] != 0) return 2;
+            return slot[2] != 0 ? 1 : 0;
         }
     }
-    return JNI_FALSE;
+    return 0;
 }
 
 bool registerModuleNatives(JNIEnv *env) {
@@ -924,15 +925,15 @@ bool registerModuleNatives(JNIEnv *env) {
     auto sConf = Z_STR("(Ljava/lang/String;Ljava/lang/String;)V");
     auto nLoad = Z_STR("nativeLoadCustomLib");
     auto sLoad = Z_STR("(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
-    auto nVis = Z_STR("nativeIsNextLineVisible");
-    auto sVis = Z_STR("()Z");
+    auto nState = Z_STR("nativeGetNextLineState");
+    auto sState = Z_STR("()I");
 
     JNINativeMethod methods[] = {
         {const_cast<char *>(nReady.c_str()), const_cast<char *>(sReady.c_str()), reinterpret_cast<void *>(jniNativeIsReady)},
         {const_cast<char *>(nEnable.c_str()), const_cast<char *>(sEnable.c_str()), reinterpret_cast<void *>(jniNativeSetEnabled)},
         {const_cast<char *>(nConf.c_str()), const_cast<char *>(sConf.c_str()), reinterpret_cast<void *>(jniNativeConfigure)},
         {const_cast<char *>(nLoad.c_str()), const_cast<char *>(sLoad.c_str()), reinterpret_cast<void *>(jniNativeLoadCustomLib)},
-        {const_cast<char *>(nVis.c_str()), const_cast<char *>(sVis.c_str()), reinterpret_cast<void *>(jniNativeIsNextLineVisible)},
+        {const_cast<char *>(nState.c_str()), const_cast<char *>(sState.c_str()), reinterpret_cast<void *>(jniNativeGetNextLineState)},
     };
     jint rc = env->RegisterNatives(cls, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
     env->DeleteLocalRef(cls);
