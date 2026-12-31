@@ -152,6 +152,8 @@ class ModuleEntry : XposedModule() {
 
     private external fun nativeGetNextLineState(): Int
 
+    private external fun nativeSetDumpDir(dirPath: String)
+
     private fun isHookEnabled(key: String): Boolean = hookToggles[key] ?: true
 
     fun onNativeLog(level: Int, message: String) {
@@ -676,6 +678,14 @@ class ModuleEntry : XposedModule() {
         if (appContext != null) return
         val resolved = context.applicationContext ?: context
         appContext = resolved
+        runCatching {
+            if (nativeLoaded.get() && nativeIsReady()) {
+                val baseDir = resolved.getExternalFilesDir(null) ?: resolved.filesDir
+                val dumpDir = File(baseDir, "ue4_dump")
+                if (!dumpDir.exists()) dumpDir.mkdirs()
+                nativeSetDumpDir(dumpDir.absolutePath)
+            }
+        }
         flushLogsAsync()
         loadEnabledCustomLibs(resolved)
     }
