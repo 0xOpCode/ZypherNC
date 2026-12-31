@@ -152,8 +152,6 @@ class ModuleEntry : XposedModule() {
 
     private external fun nativeGetNextLineState(): Int
 
-    private external fun nativeSetDumpDir(dirPath: String)
-
     private fun isHookEnabled(key: String): Boolean = hookToggles[key] ?: true
 
     fun onNativeLog(level: Int, message: String) {
@@ -678,14 +676,6 @@ class ModuleEntry : XposedModule() {
         if (appContext != null) return
         val resolved = context.applicationContext ?: context
         appContext = resolved
-        runCatching {
-            if (nativeLoaded.get() && nativeIsReady()) {
-                val baseDir = resolved.getExternalFilesDir(null) ?: resolved.filesDir
-                val dumpDir = File(baseDir, "ue4_dump")
-                if (!dumpDir.exists()) dumpDir.mkdirs()
-                nativeSetDumpDir(dumpDir.absolutePath)
-            }
-        }
         flushLogsAsync()
         loadEnabledCustomLibs(resolved)
     }
@@ -777,35 +767,6 @@ class ModuleEntry : XposedModule() {
                     chain.proceed()
                 }
             emitLog(Log.INFO, "Hooked com.gService.ESPView#DrawLine (visibility color)")
-            dumpWeaponTableOnce(clazz)
-        }
-    }
-
-    private fun dumpWeaponTableOnce(espViewClass: Class<*>) {
-        val ctx = appContext ?: return
-        runCatching {
-            val baseDir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
-            val dumpDir = File(baseDir, "ue4_dump")
-            if (!dumpDir.exists()) dumpDir.mkdirs()
-            val outFile = File(dumpDir, "weapons_table.txt")
-            if (outFile.exists() && outFile.length() > 0L) return
-
-            val ctor = espViewClass.getDeclaredConstructor(Context::class.java).apply { isAccessible = true }
-            val instance = ctor.newInstance(ctx)
-            val getWep = espViewClass.getDeclaredMethod("getWeapon", Int::class.javaPrimitiveType).apply {
-                isAccessible = true
-            }
-            val sb = StringBuilder()
-            for (id in 101000..108200) {
-                val name = getWep.invoke(instance, id) as? String
-                if (!name.isNullOrBlank()) {
-                    sb.append(id).append('\t').append(name).append('\n')
-                }
-            }
-            if (sb.isNotEmpty()) {
-                outFile.writeText(sb.toString())
-                emitLog(Log.INFO, "Weapon table dumped: ${outFile.absolutePath}")
-            }
         }
     }
 

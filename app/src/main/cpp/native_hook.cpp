@@ -73,7 +73,6 @@ struct Vec3 {
 using ReadVec3Fn = Vec3 (*)(uintptr_t);
 using ToRotatorFn = Vec3 (*)(Vec3);
 using DrawEspFromSharedBufferFn = void *(*)(void *, float, float);
-using PopulateSharedEspFn = void (*)(uintptr_t);
 using UsleepFn = int (*)(useconds_t);
 
 struct HookSlot {
@@ -119,13 +118,7 @@ std::atomic<uintptr_t> gLibBase{0};
 ReadVec3Fn gOrigReadVec3 = nullptr;
 ToRotatorFn gOrigToRotator = nullptr;
 DrawEspFromSharedBufferFn gOrigDrawEsp = nullptr;
-PopulateSharedEspFn gOrigPopulateEsp = nullptr;
 UsleepFn gOrigUsleep = nullptr;
-
-std::mutex gDumpMutex;
-std::string gDumpDir;
-std::atomic<bool> gStaticDumpStarted{false};
-std::unordered_set<int32_t> gSeenWeaponIds;
 
 thread_local bool tl_flag = false;
 thread_local float tl_bufA[3] = {0.0f, 0.0f, 0.0f};
@@ -462,187 +455,6 @@ void *hookDrawEspFromSharedBuffer(void *esp, float w, float h) {
     return ret;
 }
 
-bool isValidUserPtr(uintptr_t p) {
-    return p >= 0x10000000ULL && p <= 0x7FFFFFFFFFFFULL && (p & 3ULL) == 0;
-}
-
-uintptr_t readLoaderGotVal(uintptr_t base, uintptr_t gotOff) {
-    uintptr_t slot = *reinterpret_cast<const uintptr_t *>(base + gotOff);
-    return slot ? *reinterpret_cast<const uintptr_t *>(slot) : 0;
-}
-
-void writeMapsDump(const std::string &dir) {
-    FILE *in = std::fopen("/proc/self/maps", "r");
-    FILE *out = std::fopen((dir + "/maps.txt").c_str(), "w");
-    if (in && out) {
-        char buf[1024];
-        while (std::fgets(buf, sizeof(buf), in)) {
-            std::fputs(buf, out);
-        }
-    }
-    if (in) std::fclose(in);
-    if (out) std::fclose(out);
-}
-
-void writeOffsetsDump(const std::string &dir, uintptr_t base) {
-    FILE *out = std::fopen((dir + "/loader_offsets.txt").c_str(), "w");
-    if (!out) return;
-    struct GotEntry { const char *name; uintptr_t off; };
-    static constexpr GotEntry kEntries[] = {
-        {"UE4", 0x28ec58},
-        {"GWorld", 0x28eb48},
-        {"GNames", 0x28eb50},
-        {"Mesh", 0x28eb58},
-        {"ComponentToWorld", 0x28eb60},
-        {"StaticMesh", 0x28eb68},
-        {"RootComponent", 0x28eb70},
-        {"CameraCache", 0x28eb78},
-        {"bHidden", 0x28eb80},
-        {"bDead", 0x28eb88},
-        {"TeamID", 0x28eb90},
-        {"Role", 0x28eb98},
-        {"Health", 0x28eba0},
-        {"bEnsure", 0x28eba8},
-        {"PlayerName", 0x28ebb0},
-        {"Children", 0x28ebb8},
-        {"AttachmentReplication", 0x28ebc0},
-        {"AttachSocket", 0x28ebc8},
-        {"WeaponId", 0x28ebd0},
-        {"CurBulletInClip", 0x28ebd8},
-        {"CurMaxBulletNumInOneClip", 0x28ebe0},
-        {"AcknowledgedPawn", 0x28ebe8},
-        {"LineOfSightTo", 0x28ebf0},
-        {"WeaponManagerComponent", 0x28ebf8},
-        {"CurrentWeaponReplicated", 0x28ec00},
-        {"ShootWeaponEntityComp", 0x28ec08},
-        {"ThirdPersonCameraComponent", 0x28ec10},
-        {"FieldOfView", 0x28ec18},
-        {"Controller", 0x28ec20},
-        {"ControlRotation", 0x28ec28},
-        {"AimControlRotationAdditive", 0x28ec30},
-        {"bIsWeaponFiring", 0x28ec38},
-        {"BulletFireSpeed", 0x28ec40},
-        {"CharacterMovement", 0x28ec48},
-        {"Velocity", 0x28ec50},
-    };
-    std::fprintf(out, "libGame-Loader.so = 0x%lx\n", static_cast<unsigned long>(base));
-    for (const auto &e : kEntries) {
-        std::fprintf(out, "%s = 0x%lx\n", e.name, static_cast<unsigned long>(readLoaderGotVal(base, e.off)));
-    }
-    std::fclose(out);
-}
-
-void writeGNamesDump(const std::string &dir, uintptr_t base) {
-    uintptr_t chunks = 0;
-    for (int attempt = 0; attempt < 120; ++attempt) {
-        uintptr_t ue4 = readLoaderGotVal(base, 0x28ec58);
-        uintptr_t offGNames = readLoaderGotVal(base, 0x28eb50);
-        if (isValidUserPtr(ue4) && offGNames != 0) {
-            uintptr_t gnamesPtr = *reinterpret_cast<const uintptr_t *>(ue4 + offGNames);
-            if (isValidUserPtr(gnamesPtr)) {
-                uintptr_t cand = *reinterpret_cast<const uintptr_t *>(gnamesPtr + 0x110);
-                if (isValidUserPtr(cand)) {
-                    chunks = cand;
-                    break;
-                }
-            }
-        }
-        usleep(250000);
-    }
-    if (!isValidUserPtr(chunks)) {
-        enqueueLog(kLogWarn, "GNames dump skipped: chunks not ready after 30s");
-        return;
-    }
-
-    FILE *out = std::fopen((dir + "/gnames.txt").c_str(), "w");
-    if (!out) return;
-
-    uint32_t written = 0;
-    for (uint32_t id = 0; id < 200000; ++id) {
-        uint32_t chunkIdx = id >> 14;
-        uint32_t within = id & 0x3fffU;
-        uintptr_t chunk = *reinterpret_cast<const uintptr_t *>(chunks + static_cast<size_t>(chunkIdx) * 8);
-        if (!isValidUserPtr(chunk)) continue;
-        uintptr_t entry = *reinterpret_cast<const uintptr_t *>(chunk + static_cast<size_t>(within) * 8);
-        if (!isValidUserPtr(entry)) continue;
-        const char *str = reinterpret_cast<const char *>(entry + 0xc);
-        char clean[48]{};
-        size_t len = 0;
-        while (len < 40 && str[len] >= 0x20 && str[len] <= 0x7e) {
-            clean[len] = str[len];
-            ++len;
-        }
-        if (len > 0 && str[len] == '\0') {
-            std::fprintf(out, "%u\t%s\n", id, clean);
-            ++written;
-        }
-    }
-    std::fclose(out);
-    enqueueLog(kLogInfo, std::string("GNames dumped: ") + std::to_string(written) + " entries");
-}
-
-void *dumpWorkerMain(void *) {
-    std::string dir;
-    {
-        std::lock_guard<std::mutex> lock(gDumpMutex);
-        dir = gDumpDir;
-    }
-    uintptr_t base = gLibBase.load(std::memory_order_relaxed);
-    if (dir.empty() || base == 0) return nullptr;
-
-    writeMapsDump(dir);
-    writeOffsetsDump(dir, base);
-    writeGNamesDump(dir, base);
-    enqueueLog(kLogInfo, std::string("UE4 dump written to: ") + dir);
-    return nullptr;
-}
-
-void hookPopulateSharedEspBuffer(uintptr_t sharedBuf) {
-    if (gOrigPopulateEsp) {
-        gOrigPopulateEsp(sharedBuf);
-    }
-    uintptr_t base = gLibBase.load(std::memory_order_relaxed);
-    if (base == 0) return;
-
-    std::string dir;
-    {
-        std::lock_guard<std::mutex> lock(gDumpMutex);
-        dir = gDumpDir;
-    }
-    if (dir.empty()) return;
-
-    if (!gStaticDumpStarted.exchange(true, std::memory_order_relaxed)) {
-        pthread_t tid;
-        if (pthread_create(&tid, nullptr, dumpWorkerMain, nullptr) == 0) {
-            pthread_detach(tid);
-        }
-    }
-
-    uintptr_t pawn = readLoaderGotVal(base, 0x28ecf8);
-    uintptr_t offWepMgr = readLoaderGotVal(base, 0x28ebf8);
-    uintptr_t offCurWep = readLoaderGotVal(base, 0x28ec00);
-    uintptr_t offWepId = readLoaderGotVal(base, 0x28ebd0);
-    if (isValidUserPtr(pawn) && offWepMgr && offCurWep && offWepId) {
-        uintptr_t mgr = *reinterpret_cast<const uintptr_t *>(pawn + offWepMgr);
-        if (isValidUserPtr(mgr)) {
-            uintptr_t wep = *reinterpret_cast<const uintptr_t *>(mgr + offCurWep);
-            if (isValidUserPtr(wep)) {
-                int32_t wepId = *reinterpret_cast<const int32_t *>(wep + offWepId);
-                if (wepId >= 100000 && wepId <= 999999) {
-                    std::lock_guard<std::mutex> lock(gDumpMutex);
-                    if (gSeenWeaponIds.insert(wepId).second) {
-                        FILE *out = std::fopen((dir + "/weapons_seen.txt").c_str(), "a");
-                        if (out) {
-                            std::fprintf(out, "%d\n", wepId);
-                            std::fclose(out);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 int hookUsleep(useconds_t usec) {
     if (usec == kLoaderSleepUs) {
         uintptr_t base = gLibBase.load(std::memory_order_relaxed);
@@ -770,16 +582,6 @@ void maybeInstallTargetSymbol(void *addr, const std::string &libBase, const char
             libBase,
             name
         );
-        return;
-    }
-    if (std::strcmp(name, Z_STR("_Z23populateSharedEspBufferP15SharedEspBuffer").c_str()) == 0) {
-        installDirectHook(
-            addr,
-            reinterpret_cast<void *>(hookPopulateSharedEspBuffer),
-            reinterpret_cast<void **>(&gOrigPopulateEsp),
-            libBase,
-            name
-        );
     }
 }
 
@@ -866,8 +668,7 @@ int phdrScanCallback(struct dl_phdr_info *info, size_t, void *data) {
     enqueueLog(kLogInfo, std::string(Z_STR("Scanning ELF: ").c_str()) + libBase);
     scanLoadedElfDynamic(info, libBase);
     scanElfOnDiskSymtab(info->dlpi_name, info->dlpi_addr, libBase);
-    if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr ||
-        gOrigDrawEsp != nullptr || gOrigPopulateEsp != nullptr) {
+    if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr || gOrigDrawEsp != nullptr) {
         uintptr_t expectedBase = 0;
         if (gLibBase.compare_exchange_strong(
                 expectedBase,
@@ -1119,15 +920,6 @@ jint JNICALL jniNativeGetNextLineState(JNIEnv *, jobject) {
     return 0;
 }
 
-void JNICALL jniNativeSetDumpDir(JNIEnv *env, jobject, jstring jDir) {
-    const char *chars = jDir ? env->GetStringUTFChars(jDir, nullptr) : nullptr;
-    {
-        std::lock_guard<std::mutex> lock(gDumpMutex);
-        gDumpDir = chars ? chars : "";
-    }
-    if (chars) env->ReleaseStringUTFChars(jDir, chars);
-}
-
 bool registerModuleNatives(JNIEnv *env) {
     auto clsName = Z_STR("dev/zyphernc/module/ModuleEntry");
     jclass cls = env->FindClass(clsName.c_str());
@@ -1146,8 +938,6 @@ bool registerModuleNatives(JNIEnv *env) {
     auto sLoad = Z_STR("(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
     auto nState = Z_STR("nativeGetNextLineState");
     auto sState = Z_STR("()I");
-    auto nDump = Z_STR("nativeSetDumpDir");
-    auto sDump = Z_STR("(Ljava/lang/String;)V");
 
     JNINativeMethod methods[] = {
         {const_cast<char *>(nReady.c_str()), const_cast<char *>(sReady.c_str()), reinterpret_cast<void *>(jniNativeIsReady)},
@@ -1155,7 +945,6 @@ bool registerModuleNatives(JNIEnv *env) {
         {const_cast<char *>(nConf.c_str()), const_cast<char *>(sConf.c_str()), reinterpret_cast<void *>(jniNativeConfigure)},
         {const_cast<char *>(nLoad.c_str()), const_cast<char *>(sLoad.c_str()), reinterpret_cast<void *>(jniNativeLoadCustomLib)},
         {const_cast<char *>(nState.c_str()), const_cast<char *>(sState.c_str()), reinterpret_cast<void *>(jniNativeGetNextLineState)},
-        {const_cast<char *>(nDump.c_str()), const_cast<char *>(sDump.c_str()), reinterpret_cast<void *>(jniNativeSetDumpDir)},
     };
     jint rc = env->RegisterNatives(cls, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
     env->DeleteLocalRef(cls);
