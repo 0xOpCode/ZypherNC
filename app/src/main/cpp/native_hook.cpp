@@ -46,6 +46,10 @@ constexpr int kMaxSlots = 16;
 
 constexpr uintptr_t kOffDataX = 0x28ed10;
 constexpr uintptr_t kOffDataS = 0x28ed08;
+constexpr uintptr_t kOffSharedMmapPtr = 0x2a1748;
+constexpr size_t kSharedPlayerStart = 0x78;
+constexpr size_t kSharedPlayerStride = 0xac;
+constexpr int kSharedMaxPlayers = 100;
 constexpr uintptr_t kCallSiteMin = 0xbc4a0;
 constexpr uintptr_t kCallSiteMax = 0xbc4d0;
 constexpr float kGravity = 981.0f;
@@ -65,6 +69,7 @@ struct Vec3 {
 
 using ReadVec3Fn = Vec3 (*)(uintptr_t);
 using ToRotatorFn = Vec3 (*)(Vec3);
+using DrawEspFromSharedBufferFn = void *(*)(void *, float, float);
 
 struct HookSlot {
     void *orig = nullptr;
@@ -108,10 +113,13 @@ std::atomic<uintptr_t> gLibBase{0};
 
 ReadVec3Fn gOrigReadVec3 = nullptr;
 ToRotatorFn gOrigToRotator = nullptr;
+DrawEspFromSharedBufferFn gOrigDrawEsp = nullptr;
 
 thread_local bool tl_flag = false;
 thread_local float tl_bufA[3] = {0.0f, 0.0f, 0.0f};
 thread_local float tl_bufB[3] = {0.0f, 0.0f, 0.0f};
+thread_local bool tl_inDrawEsp = false;
+thread_local int tl_drawSlotIdx = 0;
 
 DlopenFn gDlopen = nullptr;
 DlerrorFn gDlerror = nullptr;
@@ -434,6 +442,14 @@ Vec3 hookToRotator(Vec3 v) {
     return gOrigToRotator(dir);
 }
 
+void *hookDrawEspFromSharedBuffer(void *esp, float w, float h) {
+    tl_drawSlotIdx = 0;
+    tl_inDrawEsp = true;
+    void *ret = gOrigDrawEsp ? gOrigDrawEsp(esp, w, h) : nullptr;
+    tl_inDrawEsp = false;
+    return ret;
+}
+
 bool isSystemOrSelfLib(const char *path) {
     if (!path || !*path) return true;
     if (std::strstr(path, Z_STR("libzypher_native.so").c_str()) != nullptr) return true;
@@ -538,6 +554,16 @@ void maybeInstallTargetSymbol(void *addr, const std::string &libBase, const char
             libBase,
             name
         );
+        return;
+    }
+    if (std::strcmp(name, Z_STR("_Z23DrawEspFromSharedBuffer3Espff").c_str()) == 0) {
+        installDirectHook(
+            addr,
+            reinterpret_cast<void *>(hookDrawEspFromSharedBuffer),
+            reinterpret_cast<void **>(&gOrigDrawEsp),
+            libBase,
+            name
+        );
     }
 }
 
@@ -624,7 +650,7 @@ int phdrScanCallback(struct dl_phdr_info *info, size_t, void *data) {
     enqueueLog(kLogInfo, std::string(Z_STR("Scanning ELF: ").c_str()) + libBase);
     scanLoadedElfDynamic(info, libBase);
     scanElfOnDiskSymtab(info->dlpi_name, info->dlpi_addr, libBase);
-    if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr) {
+    if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr || gOrigDrawEsp != nullptr) {
         uintptr_t expectedBase = 0;
         gLibBase.compare_exchange_strong(
             expectedBase,
@@ -840,6 +866,25 @@ jstring JNICALL jniNativeLoadCustomLib(
     return env->NewStringUTF(status.c_str());
 }
 
+jboolean JNICALL jniNativeIsNextLineVisible(JNIEnv *, jobject) {
+    if (!tl_inDrawEsp) return JNI_FALSE;
+    uintptr_t base = gLibBase.load(std::memory_order_relaxed);
+    if (base == 0) return JNI_FALSE;
+    const auto *buf = *reinterpret_cast<const uint8_t * const *>(base + kOffSharedMmapPtr);
+    if (!buf || reinterpret_cast<uintptr_t>(buf) == static_cast<uintptr_t>(-1)) {
+        return JNI_FALSE;
+    }
+    while (tl_drawSlotIdx < kSharedMaxPlayers) {
+        const uint8_t *slot = buf + kSharedPlayerStart +
+                              static_cast<size_t>(tl_drawSlotIdx) * kSharedPlayerStride;
+        ++tl_drawSlotIdx;
+        if (slot[0] != 0) {
+            return slot[2] != 0 ? JNI_TRUE : JNI_FALSE;
+        }
+    }
+    return JNI_FALSE;
+}
+
 bool registerModuleNatives(JNIEnv *env) {
     auto clsName = Z_STR("dev/zyphernc/module/ModuleEntry");
     jclass cls = env->FindClass(clsName.c_str());
@@ -856,12 +901,15 @@ bool registerModuleNatives(JNIEnv *env) {
     auto sConf = Z_STR("(Ljava/lang/String;Ljava/lang/String;)V");
     auto nLoad = Z_STR("nativeLoadCustomLib");
     auto sLoad = Z_STR("(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+    auto nVis = Z_STR("nativeIsNextLineVisible");
+    auto sVis = Z_STR("()Z");
 
     JNINativeMethod methods[] = {
         {const_cast<char *>(nReady.c_str()), const_cast<char *>(sReady.c_str()), reinterpret_cast<void *>(jniNativeIsReady)},
         {const_cast<char *>(nEnable.c_str()), const_cast<char *>(sEnable.c_str()), reinterpret_cast<void *>(jniNativeSetEnabled)},
         {const_cast<char *>(nConf.c_str()), const_cast<char *>(sConf.c_str()), reinterpret_cast<void *>(jniNativeConfigure)},
         {const_cast<char *>(nLoad.c_str()), const_cast<char *>(sLoad.c_str()), reinterpret_cast<void *>(jniNativeLoadCustomLib)},
+        {const_cast<char *>(nVis.c_str()), const_cast<char *>(sVis.c_str()), reinterpret_cast<void *>(jniNativeIsNextLineVisible)},
     };
     jint rc = env->RegisterNatives(cls, methods, static_cast<jint>(sizeof(methods) / sizeof(methods[0])));
     env->DeleteLocalRef(cls);

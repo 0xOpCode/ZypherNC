@@ -150,6 +150,8 @@ class ModuleEntry : XposedModule() {
         cacheDir: String
     ): String
 
+    private external fun nativeIsNextLineVisible(): Boolean
+
     private fun isHookEnabled(key: String): Boolean = hookToggles[key] ?: true
 
     fun onNativeLog(level: Int, message: String) {
@@ -718,6 +720,44 @@ class ModuleEntry : XposedModule() {
         if (classLoader == null) return
         for (spec in SPECS) {
             tryHookSpec(classLoader, spec, reportMiss)
+        }
+        tryHookEspDrawLine(classLoader)
+    }
+
+    private fun tryHookEspDrawLine(classLoader: ClassLoader) {
+        runCatching {
+            val clazz = Class.forName("com.gService.ESPView", false, classLoader)
+            val method = clazz.declaredMethods.firstOrNull {
+                it.name == "DrawLine" && it.parameterCount == 10
+            } ?: return
+            val key = "${System.identityHashCode(clazz)}:$method"
+            if (!hookedMethodKeys.add(key)) return
+
+            hook(method)
+                .setExceptionMode(ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val args = chain.args
+                    if (args.size == 10 &&
+                        (args[2] as? Int) == 0 &&
+                        (args[3] as? Int) == 0 &&
+                        (args[4] as? Int) == 0
+                    ) {
+                        val visible = nativeLoaded.get() && nativeIsReady() && nativeIsNextLineVisible()
+                        val updated = args.copyOf()
+                        if (visible) {
+                            updated[2] = 0
+                            updated[3] = 255
+                            updated[4] = 0
+                        } else {
+                            updated[2] = 255
+                            updated[3] = 0
+                            updated[4] = 0
+                        }
+                        return@intercept chain.proceed(updated)
+                    }
+                    chain.proceed()
+                }
+            emitLog(Log.INFO, "Hooked com.gService.ESPView#DrawLine (visibility color)")
         }
     }
 
