@@ -743,7 +743,7 @@ class ModuleEntry : XposedModule() {
                         (args[4] as? Int) == 0
                     ) {
                         val visible = nativeLoaded.get() && nativeIsReady() && nativeIsNextLineVisible()
-                        val updated = args.copyOf()
+                        val updated = args.toTypedArray()
                         if (visible) {
                             updated[2] = 0
                             updated[3] = 255
