@@ -48,8 +48,14 @@ constexpr uintptr_t kOffDataX = 0x28ed10;
 constexpr uintptr_t kOffDataS = 0x28ed08;
 constexpr uintptr_t kCallSiteMin = 0xbc4a0;
 constexpr uintptr_t kCallSiteMax = 0xbc4d0;
-constexpr float kGravity = 9.81f;
+constexpr float kGravity = 981.0f;
 constexpr float kDragCoeff = 0.0025f;
+
+inline const float *readGotFloatPtr(uintptr_t base, uintptr_t gotOff) {
+    const auto *slot = reinterpret_cast<const uintptr_t *>(base + gotOff);
+    uintptr_t ptr = *slot;
+    return ptr ? reinterpret_cast<const float *>(ptr) : nullptr;
+}
 
 struct Vec3 {
     float x;
@@ -363,7 +369,8 @@ Vec3 hookReadVec3(uintptr_t arg) {
         return ret;
     }
 
-    const auto *dataX = reinterpret_cast<const float *>(base + kOffDataX);
+    const float *dataX = readGotFloatPtr(base, kOffDataX);
+    if (!dataX) return ret;
     tl_bufA[0] = dataX[0];
     tl_bufA[1] = dataX[1];
     tl_bufA[2] = dataX[2];
@@ -385,39 +392,44 @@ Vec3 hookToRotator(Vec3 v) {
         return gOrigToRotator(v);
     }
 
-    float S = *reinterpret_cast<const float *>(base + kOffDataS);
-    if (S <= 0.0f) {
+    const float *predPos = readGotFloatPtr(base, kOffDataX);
+    const float *speedPtr = readGotFloatPtr(base, kOffDataS);
+    if (!predPos || !speedPtr) {
         return gOrigToRotator(v);
     }
+
+    float rawS = *speedPtr;
+    if (rawS <= 0.0f) {
+        return gOrigToRotator(v);
+    }
+    float speedCmPerSec = (rawS < 5000.0f) ? (rawS * 100.0f) : rawS;
+
+    float camX = predPos[0] - v.x;
+    float camY = predPos[1] - v.y;
+    float camZ = predPos[2] - v.z;
 
     float A[3] = {tl_bufA[0], tl_bufA[1], tl_bufA[2]};
     float B[3] = {tl_bufB[0], tl_bufB[1], tl_bufB[2]};
 
-    float t = std::sqrtf(B[0] * B[0] + B[1] * B[1] + B[2] * B[2]) / S;
+    float dx = A[0] - camX;
+    float dy = A[1] - camY;
+    float dz = A[2] - camZ;
+    float t = std::sqrtf(dx * dx + dy * dy + dz * dz) / speedCmPerSec;
+
     for (int i = 0; i < 3; ++i) {
-        float speed = S * std::expf(-kDragCoeff * t);
+        float speed = speedCmPerSec * std::expf(-kDragCoeff * t);
         if (speed <= 0.0f) break;
-        float dx = B[0] * t;
-        float dy = B[1] * t;
-        float dz = B[2] * t + 0.5f * kGravity * t * t;
-        float dist = std::sqrtf(dx * dx + dy * dy + dz * dz);
+        float px = A[0] + B[0] * t - camX;
+        float py = A[1] + B[1] * t - camY;
+        float pz = A[2] + B[2] * t + 0.5f * kGravity * t * t - camZ;
+        float dist = std::sqrtf(px * px + py * py + pz * pz);
         t = dist / speed;
     }
 
-    float P[3];
-    P[0] = A[0] + B[0] * t;
-    P[1] = A[1] + B[1] * t;
-    P[2] = A[2] + B[2] * t + 0.5f * kGravity * t * t;
-
-    // TODO: replace with camera position when available
-    constexpr float camX = 0.0f;
-    constexpr float camY = 0.0f;
-    constexpr float camZ = 0.0f;
-
     Vec3 dir{
-        P[0] - camX,
-        P[1] - camY,
-        P[2] - camZ
+        (A[0] + B[0] * t) - camX,
+        (A[1] + B[1] * t) - camY,
+        (A[2] + B[2] * t + 0.5f * kGravity * t * t) - camZ
     };
     return gOrigToRotator(dir);
 }
@@ -608,17 +620,18 @@ int phdrScanCallback(struct dl_phdr_info *info, size_t, void *data) {
         if (!gScannedLibs.insert(info->dlpi_name).second) return 0;
     }
 
-    uintptr_t expectedBase = 0;
-    gLibBase.compare_exchange_strong(
-        expectedBase,
-        static_cast<uintptr_t>(info->dlpi_addr),
-        std::memory_order_acq_rel
-    );
-
     std::string libBase = baseFileName(info->dlpi_name);
     enqueueLog(kLogInfo, std::string(Z_STR("Scanning ELF: ").c_str()) + libBase);
     scanLoadedElfDynamic(info, libBase);
     scanElfOnDiskSymtab(info->dlpi_name, info->dlpi_addr, libBase);
+    if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr) {
+        uintptr_t expectedBase = 0;
+        gLibBase.compare_exchange_strong(
+            expectedBase,
+            static_cast<uintptr_t>(info->dlpi_addr),
+            std::memory_order_acq_rel
+        );
+    }
     return 0;
 }
 
