@@ -54,6 +54,9 @@ constexpr uintptr_t kCallSiteMin = 0xbc4a0;
 constexpr uintptr_t kCallSiteMax = 0xbc4d0;
 constexpr float kGravity = 0.0f;
 constexpr float kDragCoeff = 0.0025f;
+constexpr useconds_t kLoaderSleepUs = 0x3e80;
+constexpr useconds_t kClampedSleepUs = 8000;
+constexpr uintptr_t kLoaderCodeSpan = 0x300000;
 
 inline const float *readGotFloatPtr(uintptr_t base, uintptr_t gotOff) {
     const auto *slot = reinterpret_cast<const uintptr_t *>(base + gotOff);
@@ -71,6 +74,7 @@ using ReadVec3Fn = Vec3 (*)(uintptr_t);
 using ToRotatorFn = Vec3 (*)(Vec3);
 using DrawEspFromSharedBufferFn = void *(*)(void *, float, float);
 using CheckLosFn = uint64_t (*)(uintptr_t, uintptr_t, Vec3);
+using UsleepFn = int (*)(useconds_t);
 
 struct HookSlot {
     void *orig = nullptr;
@@ -116,6 +120,7 @@ ReadVec3Fn gOrigReadVec3 = nullptr;
 ToRotatorFn gOrigToRotator = nullptr;
 DrawEspFromSharedBufferFn gOrigDrawEsp = nullptr;
 CheckLosFn gOrigCheckLos = nullptr;
+UsleepFn gOrigUsleep = nullptr;
 
 thread_local bool tl_flag = false;
 thread_local float tl_bufA[3] = {0.0f, 0.0f, 0.0f};
@@ -462,6 +467,19 @@ uint64_t hookCheckLineOfSight(uintptr_t ctrl, uintptr_t actor, Vec3 pos) {
     return 0;
 }
 
+int hookUsleep(useconds_t usec) {
+    if (usec == kLoaderSleepUs) {
+        uintptr_t base = gLibBase.load(std::memory_order_relaxed);
+        if (base != 0) {
+            uintptr_t ra = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+            if (ra >= base && (ra - base) < kLoaderCodeSpan) {
+                usec = kClampedSleepUs;
+            }
+        }
+    }
+    return gOrigUsleep ? gOrigUsleep(usec) : 0;
+}
+
 bool isSystemOrSelfLib(const char *path) {
     if (!path || !*path) return true;
     if (std::strstr(path, Z_STR("libzypher_native.so").c_str()) != nullptr) return true;
@@ -675,11 +693,27 @@ int phdrScanCallback(struct dl_phdr_info *info, size_t, void *data) {
     if (gOrigReadVec3 != nullptr || gOrigToRotator != nullptr ||
         gOrigDrawEsp != nullptr || gOrigCheckLos != nullptr) {
         uintptr_t expectedBase = 0;
-        gLibBase.compare_exchange_strong(
-            expectedBase,
-            static_cast<uintptr_t>(info->dlpi_addr),
-            std::memory_order_acq_rel
-        );
+        if (gLibBase.compare_exchange_strong(
+                expectedBase,
+                static_cast<uintptr_t>(info->dlpi_addr),
+                std::memory_order_acq_rel
+            )) {
+            auto libC = Z_STR("libc.so");
+            void *usleepAddr = resolveSymbolByHash(
+                libC.c_str(),
+                obf::gnuHashCt("usleep"),
+                obf::sysvHashCt("usleep")
+            );
+            if (usleepAddr) {
+                installDirectHook(
+                    usleepAddr,
+                    reinterpret_cast<void *>(hookUsleep),
+                    reinterpret_cast<void **>(&gOrigUsleep),
+                    libC.c_str(),
+                    Z_STR("usleep").c_str()
+                );
+            }
+        }
     }
     return 0;
 }
