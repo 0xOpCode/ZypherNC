@@ -533,18 +533,31 @@ void writeOffsetsDump(const std::string &dir, uintptr_t base) {
 }
 
 void writeGNamesDump(const std::string &dir, uintptr_t base) {
-    uintptr_t ue4 = readLoaderGotVal(base, 0x28ec58);
-    uintptr_t offGNames = readLoaderGotVal(base, 0x28eb50);
-    if (!isValidUserPtr(ue4) || offGNames == 0) return;
-
-    uintptr_t gnamesPtr = *reinterpret_cast<const uintptr_t *>(ue4 + offGNames);
-    if (!isValidUserPtr(gnamesPtr)) return;
-    uintptr_t chunks = *reinterpret_cast<const uintptr_t *>(gnamesPtr + 0x110);
-    if (!isValidUserPtr(chunks)) return;
+    uintptr_t chunks = 0;
+    for (int attempt = 0; attempt < 120; ++attempt) {
+        uintptr_t ue4 = readLoaderGotVal(base, 0x28ec58);
+        uintptr_t offGNames = readLoaderGotVal(base, 0x28eb50);
+        if (isValidUserPtr(ue4) && offGNames != 0) {
+            uintptr_t gnamesPtr = *reinterpret_cast<const uintptr_t *>(ue4 + offGNames);
+            if (isValidUserPtr(gnamesPtr)) {
+                uintptr_t cand = *reinterpret_cast<const uintptr_t *>(gnamesPtr + 0x110);
+                if (isValidUserPtr(cand)) {
+                    chunks = cand;
+                    break;
+                }
+            }
+        }
+        usleep(250000);
+    }
+    if (!isValidUserPtr(chunks)) {
+        enqueueLog(kLogWarn, "GNames dump skipped: chunks not ready after 30s");
+        return;
+    }
 
     FILE *out = std::fopen((dir + "/gnames.txt").c_str(), "w");
     if (!out) return;
 
+    uint32_t written = 0;
     for (uint32_t id = 0; id < 200000; ++id) {
         uint32_t chunkIdx = id >> 14;
         uint32_t within = id & 0x3fffU;
@@ -561,9 +574,11 @@ void writeGNamesDump(const std::string &dir, uintptr_t base) {
         }
         if (len > 0 && str[len] == '\0') {
             std::fprintf(out, "%u\t%s\n", id, clean);
+            ++written;
         }
     }
     std::fclose(out);
+    enqueueLog(kLogInfo, std::string("GNames dumped: ") + std::to_string(written) + " entries");
 }
 
 void *dumpWorkerMain(void *) {
@@ -613,7 +628,7 @@ void hookPopulateSharedEspBuffer(uintptr_t sharedBuf) {
             uintptr_t wep = *reinterpret_cast<const uintptr_t *>(mgr + offCurWep);
             if (isValidUserPtr(wep)) {
                 int32_t wepId = *reinterpret_cast<const int32_t *>(wep + offWepId);
-                if (wepId > 0) {
+                if (wepId >= 100000 && wepId <= 999999) {
                     std::lock_guard<std::mutex> lock(gDumpMutex);
                     if (gSeenWeaponIds.insert(wepId).second) {
                         FILE *out = std::fopen((dir + "/weapons_seen.txt").c_str(), "a");
